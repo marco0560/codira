@@ -113,6 +113,71 @@ def test_exact_feature_answers_select_source_definitions(
     assert result.functions[0].signature == expected
 
 
+@pytest.mark.parametrize(
+    "operand",
+    [
+        b"clang::lifetimebound",
+        b"gnu::nonnull",
+        b"clang::lifetimebound /* comment */",
+        b"/* before */ clang /* between */ :: /* after */ lifetimebound",
+    ],
+)
+def test_scoped_attribute_feature_query_keeps_valid_declarations(
+    tmp_path: Path, operand: bytes
+) -> None:
+    """Recover valid declarations behind standard scoped attribute queries.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Trusted control root.
+    operand : bytes
+        Scoped attribute token accepted by the C++ preprocessor.
+
+    Returns
+    -------
+    None
+        The parser diagnostic is absent and the declaration remains indexed.
+    """
+    source = (
+        b"#if __has_cpp_attribute(" + operand + b")\n"
+        b"class ScopedAttributeProbe { int member; };\n"
+        b"#endif\n"
+    )
+    result = _analyze(tmp_path, source, {})
+    assert result.index_symbols
+    assert result.status is None
+    assert [item.name for item in result.classes] == ["ScopedAttributeProbe"]
+
+
+@pytest.mark.parametrize("operand", [b"clang::", b"one::two::three"])
+def test_malformed_scoped_attribute_query_remains_partial(
+    tmp_path: Path, operand: bytes
+) -> None:
+    """Do not hide an incomplete scoped feature operand as valid syntax.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Trusted control root.
+    operand : bytes
+        Malformed scoped attribute token.
+
+    Returns
+    -------
+    None
+        Unsupported or malformed input retains the parser diagnostic.
+    """
+    source = (
+        b"#if __has_cpp_attribute(" + operand + b")\n"
+        b"class MalformedScopedAttributeProbe {};\n"
+        b"#endif\n"
+    )
+    result = _analyze(tmp_path, source, {})
+    assert result.status is not None
+    assert any(item.category == "grammar_error" for item in result.status.diagnostics)
+
+
 def test_source_operator_override_wins(tmp_path: Path) -> None:
     """Use a reaching source definition rather than an old opaque operator answer.
 

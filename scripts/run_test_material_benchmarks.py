@@ -1632,7 +1632,7 @@ class Campaign:
         manifest: Path,
         root: Path,
         retry_failed: bool,
-        architecture_timeout_seconds: float = 300,
+        architecture_timeout_seconds: float = 600,
         svg_timeout_seconds: float = 180,
     ) -> None:
         """Configure isolated state and per-render limits for one local run.
@@ -3417,8 +3417,52 @@ def snapshot_failure_evidence(
     return evidence_rows
 
 
+def select_preparation_profiles(
+    spec: dict[str, Any], selected_profiles: list[str]
+) -> None:
+    """Restrict a fresh preparation to declared profiles and configurations.
+
+    Parameters
+    ----------
+    spec : dict
+        Mutable copy of the source manifest.
+    selected_profiles : list[str]
+        Unique profile identifiers to retain.
+
+    Returns
+    -------
+    None
+        The copied manifest is filtered in place.
+
+    Raises
+    ------
+    ValueError
+        If a selected profile is repeated, unknown or lacks a configuration.
+    """
+    available = [profile["id"] for profile in spec["profiles"]]
+    if len(set(selected_profiles)) != len(selected_profiles) or not set(
+        selected_profiles
+    ).issubset(available):
+        reject("selected profiles must be unique identifiers in the manifest")
+    spec["profiles"] = [
+        profile for profile in spec["profiles"] if profile["id"] in selected_profiles
+    ]
+    for repo in spec["repositories"]:
+        if not set(selected_profiles).issubset(repo["configs"]):
+            reject("selected profile missing configuration for " + repo["label"])
+        repo["configs"] = {
+            name: path
+            for name, path in repo["configs"].items()
+            if name in selected_profiles
+        }
+
+
 def prepare_recovery(
-    manifest: Path, original_run: Path | None, destination: Path, exclusions: list[str]
+    manifest: Path,
+    original_run: Path | None,
+    destination: Path,
+    exclusions: list[str],
+    selected_profiles: list[str] | None = None,
 ) -> Path:
     """Freeze a new operator-selected plan while preserving original evidence.
 
@@ -3432,11 +3476,20 @@ def prepare_recovery(
         New durable directory; must not already exist.
     exclusions : list[str]
         Explicit repository:analyzer:relative-path exclusions.
+    selected_profiles : list[str] or None, optional
+        Profile identifiers to retain for a fresh controlled comparison.
 
     Returns
     -------
     pathlib.Path
         Prepared manifest; no workload is launched.
+
+    Raises
+    ------
+    ValueError
+        If inputs, selections, source digests or the destination are invalid.
+    OSError
+        If the source or destination cannot be read or written.
     """
     if original_run is None and exclusions:
         reject("exclusions require an original run for evidence-linked recovery")
@@ -3459,6 +3512,14 @@ def prepare_recovery(
     if destination.exists():
         reject("recovery directory exists; choose a fresh identity")
     spec = json.loads(manifest.read_text())
+    if selected_profiles:
+        if original_run is not None:
+            reject("profile selection requires a fresh plan, not a recovery")
+        select_preparation_profiles(spec, selected_profiles)
+        spec.setdefault("limitations", []).append(
+            "Capability descriptions originate in the full source suite; "
+            "only the selected profiles are executed."
+        )
     selected: dict[str, dict[str, list[str]]] = {}
     labels = {repo["label"] for repo in spec["repositories"]}
     for exclusion in exclusions:
@@ -3505,6 +3566,7 @@ def prepare_recovery(
         "original_manifest_sha256": digest(manifest),
         "original_config_digests": configs,
         "operator_exclusions": selected,
+        "selected_profiles": selected_profiles,
         "failure_evidence": [],
     }
     destination.mkdir(parents=True)
@@ -3551,9 +3613,10 @@ def prepare_operator_recovery(args: argparse.Namespace) -> Path | None:
             None if args.prepare_recovery is None else args.prepare_recovery.resolve(),
             args.recovery_dir.resolve(),
             args.exclude_file,
+            args.select_profile,
         )
-    if args.exclude_file or args.recovery_dir:
-        reject("exclusions and recovery directory require --prepare-recovery")
+    if args.exclude_file or args.recovery_dir or args.select_profile:
+        reject("preparation options require --prepare-plan or --prepare-recovery")
     return None
 
 
@@ -3804,13 +3867,20 @@ def main() -> int:
     parser.add_argument("--prepare-plan", action="store_true")
     parser.add_argument("--recovery-dir", type=Path)
     parser.add_argument(
+        "--select-profile",
+        action="append",
+        default=[],
+        metavar="PROFILE",
+        help="Retain a profile in a fresh prepared plan; repeat for paired runs",
+    )
+    parser.add_argument(
         "--exclude-file", action="append", default=[], metavar="REPO:ANALYZER:PATH"
     )
     parser.add_argument(
         "--architecture-timeout-seconds",
         type=float,
-        default=300,
-        help="Outer architecture-command deadline; default 300 seconds, 0 disables",
+        default=600,
+        help="Outer architecture-command deadline; default 600 seconds, 0 disables",
     )
     parser.add_argument(
         "--svg-timeout-seconds",
@@ -3858,6 +3928,7 @@ def main() -> int:
         "profiles": spec["profiles"],
         "scope": spec["capabilities"],
         "size_gaps": spec["coverage_gaps"],
+        "limitations": spec.get("limitations", []),
         "execute": args.run,
         "model_readiness_timeout_seconds": args.model_readiness_timeout_seconds,
         "architecture_timeout_seconds": args.architecture_timeout_seconds,

@@ -158,10 +158,13 @@ def test_partial_queries_retry_and_recovery(
     config.write_text(
         config.read_text() + '[index.coverage]\nexclude_suffixes = [".txt"]\n'
     )
+    capsys.readouterr()
     _ensure_index(tmp_path)
+    assert "refreshing... (analysis fingerprint)" in capsys.readouterr().err
     assert str(malformed) in analyze.call_args.args[1]
     malformed.write_text("def recovered():\n    return 1\n")
     _ensure_index(tmp_path)
+    assert "refreshing... (failed source)" in capsys.readouterr().err
     assert index_coverage(tmp_path)["complete"] is True
     recovered = cast(
         "dict[str, object]", MCPAdapter(tmp_path).symbol("recovered")["result"]

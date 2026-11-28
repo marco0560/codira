@@ -997,6 +997,57 @@ def test_exclusion_recovery_is_new_identity_and_preserves_evidence(
     assert not (tmp_path / "changed-recovery").exists()
 
 
+def test_preparation_selects_profiles_without_changing_source(tmp_path: Path) -> None:
+    """Freeze selected profiles and reject invalid selections before writing.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable manifest and configurations.
+
+    Returns
+    -------
+    None
+        Profile selection preserves source inputs and records provenance.
+    """
+    for name in ("sqlite", "duckdb", "other"):
+        (tmp_path / f"{name}.toml").write_text(f'name = "{name}"\n')
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "profiles": [{"id": name} for name in ("sqlite", "duckdb", "other")],
+                "repositories": [
+                    {
+                        "label": "example",
+                        "configs": {
+                            name: f"{name}.toml"
+                            for name in ("sqlite", "duckdb", "other")
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    source_digest = RUNNER.digest(manifest)
+    prepared = RUNNER.prepare_recovery(
+        manifest, None, tmp_path / "paired", [], ["sqlite", "duckdb"]
+    )
+    spec = json.loads(prepared.read_text())
+    assert [profile["id"] for profile in spec["profiles"]] == ["sqlite", "duckdb"]
+    assert set(spec["repositories"][0]["configs"]) == {"sqlite", "duckdb"}
+    assert spec["recovery"]["selected_profiles"] == ["sqlite", "duckdb"]
+    assert RUNNER.digest(manifest) == source_digest
+    with pytest.raises(ValueError, match="selected profiles"):
+        RUNNER.prepare_recovery(manifest, None, tmp_path / "invalid", [], ["missing"])
+    assert not (tmp_path / "invalid").exists()
+    with pytest.raises(ValueError, match="selected profiles"):
+        RUNNER.prepare_recovery(
+            manifest, None, tmp_path / "duplicate", [], ["sqlite", "sqlite"]
+        )
+    assert not (tmp_path / "duplicate").exists()
+
+
 def test_baseline_preparation_and_resume_identity_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

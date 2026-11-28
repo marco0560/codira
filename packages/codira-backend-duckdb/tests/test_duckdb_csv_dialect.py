@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import duckdb
 import pytest
 
+import codira_backend_duckdb.duckdb_artifact_persistence as artifact_persistence
 from codira_backend_duckdb.duckdb_artifact_persistence import (
     _flush_call_record_rows,
     _flush_callable_ref_record_rows,
@@ -25,13 +27,20 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.parametrize("reference", [False, True])
-def test_bulk_csv_preserves_late_quoted_fields(reference: bool) -> None:
+@pytest.mark.parametrize(
+    "first_base", ["first\nsecond", "first\r\nsecond", "first\rcarriage-return"]
+)
+def test_bulk_csv_preserves_late_quoted_fields(
+    reference: bool, first_base: str
+) -> None:
     """Retain dialect-sensitive fields after a long plain-text prefix.
 
     Parameters
     ----------
     reference : bool
         Whether to exercise callable references instead of calls.
+    first_base : str
+        Line break placed in the first row before the long plain-text prefix.
 
     Returns
     -------
@@ -83,9 +92,11 @@ def test_bulk_csv_preserves_late_quoted_fields(reference: bool) -> None:
                 "",
                 "first\nsecond",
                 "first\r\nsecond",
+                "first\rcarriage-return",
             )
         ]
-        calls = [plain] * 25_000 + special
+        first = next(row for row in special if row[5] == first_base)
+        calls = [first] + [plain] * 25_000 + [row for row in special if row != first]
         if reference:
             refs: list[RefRow] = [
                 (
@@ -299,6 +310,7 @@ def test_reference_scan_csv_preserves_embedded_quotes_and_delimiters() -> None:
             (7, 2501, "CHECK: call void @f(i32 1, i32 2)"),
             (7, 2502, ""),
             (7, 2503, 'first line\nsecond line with "quotes"'),
+            (7, 2504, "carriage\rreturn in source"),
         )
     )
     with duckdb.connect(":memory:") as raw:
@@ -314,3 +326,89 @@ def test_reference_scan_csv_preserves_embedded_quotes_and_delimiters() -> None:
         ).fetchall()
 
     assert actual == rows
+
+
+def test_bulk_csv_parse_failure_rolls_back_partial_insert(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep malformed CSV batches from publishing a valid prefix.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary directory for the malformed transport payload.
+    monkeypatch : pytest.MonkeyPatch
+        Replace CSV staging with a payload containing one valid and one
+        malformed record.
+
+    Returns
+    -------
+    None
+        The failed insert leaves the destination table empty and removes its
+        temporary transport file.
+    """
+    csv_path = tmp_path / "malformed.csv"
+    csv_path.write_text(
+        "1,module,owner,,attribute,valid,target,,,,,,,23,17\r\n"
+        '2,module,owner,,attribute,"unterminated,target,,,,,,,24,17\r\n',
+        encoding="utf-8",
+    )
+
+    def malformed_csv(rows: list[CallRow]) -> tuple[Path, str]:
+        """Return the malformed payload for persistence testing.
+
+        Parameters
+        ----------
+        rows : list of CallRow
+            Rows the normal staging function would serialize.
+
+        Returns
+        -------
+        tuple[pathlib.Path, str]
+            Prepared malformed CSV path and null sentinel.
+        """
+        del rows
+        return csv_path, "__unused_null_token__"
+
+    monkeypatch.setattr(
+        artifact_persistence,
+        "_temporary_csv_path_for_rows",
+        malformed_csv,
+    )
+
+    with duckdb.connect(":memory:") as raw:
+        for statement in DDL:
+            raw.execute(statement)
+        conn = cast("_DuckDBPersistenceConnection", raw)
+
+        with pytest.raises(duckdb.InvalidInputException):
+            _flush_call_record_rows(
+                conn,
+                [
+                    cast(
+                        "CallRow",
+                        (
+                            1,
+                            "module",
+                            "owner",
+                            None,
+                            "attribute",
+                            "valid",
+                            "target",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            23,
+                            17,
+                        ),
+                    )
+                ],
+            )
+
+        assert raw.execute("SELECT count(*) FROM call_records").fetchone() == (0,)
+
+    assert not csv_path.exists()

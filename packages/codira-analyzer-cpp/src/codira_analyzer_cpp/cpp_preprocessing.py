@@ -115,6 +115,68 @@ def _nodes(root: Node) -> Iterator[Node]:
         pending.extend(reversed(node.children))
 
 
+_ATTRIBUTE_SPACING = rb"(?:[ \t\f\v]|/\*(?:[^*]|\*(?!/))*\*/)*"
+_SCOPED_CPP_ATTRIBUTE = re.compile(
+    _ATTRIBUTE_SPACING
+    + rb"(?P<namespace>[A-Za-z_][A-Za-z_0-9]*)"
+    + _ATTRIBUTE_SPACING
+    + rb"::"
+    + _ATTRIBUTE_SPACING
+    + rb"[A-Za-z_][A-Za-z_0-9]*"
+    + _ATTRIBUTE_SPACING
+)
+
+
+def _scoped_cpp_attribute_source(source: bytes, root: Node) -> bytes:
+    """Make scoped attribute feature operands parseable without changing coordinates.
+
+    Parameters
+    ----------
+    source : bytes
+        Equal-width C++ parser input and source-coordinate buffer.
+    root : tree_sitter.Node
+        Provider tree containing any parser-recovered feature-test calls.
+
+    Returns
+    -------
+    bytes
+        Equal-width parser view with recognized ``vendor::attribute`` operands
+        replaced by one opaque identifier. The original source remains the
+        extraction and preprocessing-evidence authority.
+
+    Notes
+    -----
+    ``tree-sitter-cpp`` accepts an unqualified ``__has_cpp_attribute`` operand
+    but reports an error for the standard scoped spelling. This view adapts only
+    the operand grammar, preserves line endings and byte offsets, and does not
+    evaluate or select the conditional branch.
+    """
+    projected = bytearray(source)
+    changed = False
+    for node in _nodes(root):
+        if node.type != "call_expression":
+            continue
+        function = node.child_by_field_name("function")
+        arguments = node.child_by_field_name("arguments")
+        if function is None or arguments is None:
+            continue
+        if source[function.start_byte : function.end_byte] != b"__has_cpp_attribute":
+            continue
+        operand_start = arguments.start_byte + 1
+        operand_end = arguments.end_byte - 1
+        operand = source[operand_start:operand_end]
+        match = _SCOPED_CPP_ATTRIBUTE.fullmatch(operand)
+        if match is None:
+            continue
+        first_token = operand_start + match.start("namespace")
+        for offset in range(operand_start, operand_end):
+            if source[offset] not in b"\r\n":
+                projected[offset] = 32
+        projected[first_token] = ord("x")
+        changed = True
+    return bytes(projected) if changed else source
+
+
 def _keyword_macro_overridden(
     keyword: bytes,
     source: bytes,
@@ -1836,6 +1898,10 @@ def _parse_cpp_source(
     )
     if conditional_view != working:
         working = conditional_view
+        basis = parser.parse(working).root_node
+    scoped_attribute_view = _scoped_cpp_attribute_source(working, basis)
+    if scoped_attribute_view != working:
+        working = scoped_attribute_view
         basis = parser.parse(working).root_node
     if not original.has_error and working == source:
         return original

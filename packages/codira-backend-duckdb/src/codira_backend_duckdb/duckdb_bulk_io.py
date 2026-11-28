@@ -17,6 +17,7 @@ _CSV_READ_OPTIONS = """
     delim=',',
     quote='"',
     escape='"',
+    new_line='\\r\\n',
     nullstr=?
 """
 

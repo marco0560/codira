@@ -41,7 +41,7 @@ Stress family reads request partial coverage explicitly; strict family validatio
 and reindex probes are withheld when a member is partial. Foreground daemon
 reconciliation reuses unchanged failure snapshots. Both suites pass an explicit
 `--svg-timeout-seconds` (default 180) to Codira. The independent runner
-`--architecture-timeout-seconds` (default 300) bounds the whole architecture
+`--architecture-timeout-seconds` (default 600) bounds the whole architecture
 command. Zero disables the corresponding limit only; an outer deadline may
 interrupt rendering sooner. Both values appear in plan/provenance and participate
 in resume identity. Outer timeouts terminate only the launcher's owned process
@@ -106,6 +106,22 @@ STRESS_PLAN_DIR="$PWD/.artifacts/benchmarks/test-material/stress-fixed-r1"
 uv run python scripts/run_test_material_benchmarks.py "$SOURCE_CHECKOUT/benchmarks/performance/test-material-20261010/local-stress.local.json" --prepare-plan --recovery-dir "$STRESS_PLAN_DIR"
 uv run python scripts/run_test_material_benchmarks.py "$STRESS_PLAN_DIR/manifest.json" --run --run-id stress-fixed-r1
 ```
+
+For a controlled comparison, prepare a separate fresh plan with repeated
+`--select-profile` options, for example `sqlite-onnx-exact` and
+`duckdb-onnx-exact`. The plan retains the same pinned repositories while
+recording the selected profiles and original configuration digests. Profile
+selection is only available for a fresh plan, not recovery of an existing run.
+The original capability descriptions describe the full suite, so inspect the
+selected profile definitions to determine what the prepared plan executes.
+
+To inventory retained coverage diagnostics without changing campaign status,
+run `uv run python scripts/triage_test_material_coverage.py RUN_DIRECTORY`.
+Its JSON identifies the source outputs and their digests and groups observed
+reasons. A row can carry multiple diagnostic tags; repeated samples can repeat
+the same source path. The report does not decide whether a finding is expected
+or establish complete coverage. Add `--include-findings` to list individual
+path/reason pairs and their observation counts for further investigation.
 
 If stress already has evidence, use `--prepare-recovery STRESS_ORIGINAL_RUN` instead
 of `--prepare-plan`; exclusion recovery uses the same options in either suite.

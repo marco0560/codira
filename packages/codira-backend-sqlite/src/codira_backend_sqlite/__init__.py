@@ -547,6 +547,7 @@ class SQLiteIndexBackend:
                 ce.external_target_kind,
                 ce.external_target_name, ce.resolved
             FROM call_edges ce JOIN files f ON f.id = ce.caller_file_id
+            WHERE ce.callee_module IS NOT NULL
             ORDER BY ce.caller_module, ce.caller_name,
                 COALESCE(ce.callee_module, ''), COALESCE(ce.callee_name, ''),
                 COALESCE(ce.external_target_kind, ''),
@@ -557,6 +558,7 @@ class SQLiteIndexBackend:
                 cr.target_name, cr.external_target_kind,
                 cr.external_target_name, cr.resolved
             FROM callable_refs cr JOIN files f ON f.id = cr.owner_file_id
+            WHERE cr.target_module IS NOT NULL
             ORDER BY cr.owner_module, cr.owner_name,
                 COALESCE(cr.target_module, ''), COALESCE(cr.target_name, ''),
                 COALESCE(cr.external_target_kind, ''),

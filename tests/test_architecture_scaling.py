@@ -29,6 +29,7 @@ from codira.architecture_report import (
     write_architecture_artifacts,
 )
 from codira.cli import main
+from codira.contracts_architecture import BulkArchitectureBackend
 from codira.indexer import index_repo
 from codira.registry import active_index_backend
 
@@ -205,16 +206,24 @@ def test_bulk_architecture_preserves_legacy_facts(
     )
     (tmp_path / "target.py").write_text("def target():\n    return 1\n")
     (tmp_path / "source.py").write_text(
-        "from target import target\ndef caller():\n    callback = target\n    print(target())\n"
+        "from target import target\ndef caller():\n    callback = target\n"
+        "    unresolved_callback = missing\n    print(target())\n"
         + "\n".join(f"def item{i}():\n    return {i}\n" for i in range(150))
     )
     assert index_repo(tmp_path).failed == 0
     backend = active_index_backend(root=tmp_path)
+    assert isinstance(backend, BulkArchitectureBackend)
     conn = CountingConnection(
         cast("BackendQueryConnection", backend.open_connection(tmp_path))
     )
     try:
+        bulk_snapshot = backend.architecture_snapshot(tmp_path, conn=conn)
+        assert bulk_snapshot.calls
+        assert all(row[3] is not None for row in bulk_snapshot.calls)
+        assert all(row[3] is not None for row in bulk_snapshot.references)
         legacy_snapshot = ARCH._legacy_architecture_snapshot(backend, tmp_path, conn)
+        assert any(row[3] is None for row in legacy_snapshot.calls)
+        assert any(row[3] is None for row in legacy_snapshot.references)
         expected = ARCH._architecture_model_from_snapshot(tmp_path, legacy_snapshot)
         conn.statements.clear()
         model = ARCH.build_architecture_model_from_index(tmp_path, conn=conn)

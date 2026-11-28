@@ -1210,19 +1210,30 @@ def _inspect_generation_freshness(root: Path) -> IndexRebuildRequest | None:
             raise ValueError(message)
         if generation.partial:
             failed_files = generation.failed_files or []
-            changed = generation.analysis_fingerprint != analysis_fingerprint(root)
+            fingerprint_changed = (
+                generation.analysis_fingerprint != analysis_fingerprint(root)
+            )
+            source_changed = False
             for failure in failed_files:
                 try:
-                    changed = (
-                        changed
+                    source_changed = (
+                        source_changed
                         or str(file_metadata(root / failure["path"])["hash"])
                         != failure["sha256"]
                     )
                 except FileNotFoundError:
-                    changed = True
-            if changed:
+                    source_changed = True
+            if fingerprint_changed or source_changed:
+                reasons = []
+                if fingerprint_changed:
+                    reasons.append("analysis fingerprint")
+                if source_changed:
+                    reasons.append("failed source")
                 return IndexRebuildRequest(
-                    message="[codira] Failed source or analysis configuration changed — refreshing...",
+                    message=(
+                        "[codira] Failed source or analysis configuration changed"
+                        f" — refreshing... ({', '.join(reasons)})"
+                    ),
                     reset_db=False,
                     stderr=True,
                 )

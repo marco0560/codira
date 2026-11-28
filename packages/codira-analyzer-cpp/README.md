@@ -96,6 +96,12 @@ the original source for signatures and call positions. The recovered tree is use
 only when it is wholly clean; unrelated syntax errors retain the original tree.
 This does not evaluate compilation conditions or perform semantic validation.
 
+For a valid scoped feature query such as
+`__has_cpp_attribute(clang::lifetimebound)`, a coordinate-preserving parser
+view adapts the scoped operand without deciding whether the feature exists or
+selecting a branch. Extraction continues to use the original source bytes;
+malformed operands retain parser diagnostics.
+
 ## Linkage and record methods
 
 Single and braced `extern "C"` / `extern "C++"` declarations retain their
