@@ -95,14 +95,20 @@
               "schema",
               "package",
               "release",
-              "manifest"
+              "manifest",
+              "document",
+              "jsonc",
+              "jsonl"
             ],
             "items": {
               "enum": [
                 "schema",
                 "package",
                 "release",
-                "manifest"
+                "manifest",
+                "document",
+                "jsonc",
+                "jsonl"
               ],
               "type": "string"
             },
@@ -122,6 +128,13 @@
             "items": {
               "minLength": 1,
               "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "jsonl_paths": {
+            "default": [],
+            "items": {
               "type": "string"
             },
             "type": "array"

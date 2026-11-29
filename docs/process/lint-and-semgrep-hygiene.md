@@ -108,13 +108,13 @@ src/codira/contracts.py:3598 PLR0913 — exact symbol lookup keeps the optional
     stable identity alongside the existing root, name, prefix, and connection filters.
 src/codira/contracts.py:17 EM101,TRY003 — public contract validation keeps
     short, consistent exception messages at the typed boundary.
-src/codira/config_validation.py:574 C901 — configuration semantics remain deliberately
+src/codira/config_validation.py:629 C901 — configuration semantics remain deliberately
     centralized so versioned breaking-change guidance is deterministic.
 src/codira/daemon/service_spec.py:110 PLR0913 — one factory records the full,
     immutable workspace service identity needed by all platform adapters.
 src/codira/daemon/launchd.py:159 PLR0913 — injected platform/process seams keep
     launchd rendering deterministic and testable.
-src/codira/daemon/runtime.py:133 PLR0913 — foreground daemon dependencies are
+src/codira/daemon/runtime.py:180 PLR0913 — foreground daemon dependencies are
     explicit runtime controls rather than hidden globals.
 src/codira/migration.py:153 PLR0913 — migration preview reports every resolved
     workspace input without mutating registration state.
@@ -122,7 +122,7 @@ src/codira/query_daemon_lifecycle.py:580 PLR0913 — service lifecycle inputs ar
     explicit to preserve platform-independent restart behavior.
 src/codira/query_daemon_ipc.py:918 PLR0913 — IPC server construction exposes its
     authentication, runtime, and connection-boundary dependencies.
-src/codira/cli_index.py:151 C901,PLR0912 — index CLI failure/reporting branches are
+src/codira/cli_index.py:150 C901,PLR0912 — index CLI failure/reporting branches are
     deliberately explicit because they are the user-facing command contract.
 src/codira/cli_queries.py:2439 PLR0913 — daemon context rendering receives the complete
     explicit query/output/profile request after freshness has been established.
@@ -324,8 +324,8 @@ host parser.
 
 
 - `scripts/clang_parity_qualification.py:3108` (BLE001): Retain terminal evidence for every failed native preparation attempt.
-- `scripts/run_test_material_benchmarks.py:3174` (TRY003): Raise the dedicated daemon prerequisite exception with the repository, upstream index status, and retained evidence path in one actionable diagnostic.
-- `scripts/run_test_material_benchmarks.py:4067` (BLE001): Persist extension failures uniformly while the logger keeps concise diagnostics for expected prerequisites and tracebacks for unexpected faults.
+- `scripts/run_test_material_benchmarks.py:4428` (TRY003): Raise the dedicated daemon prerequisite exception with the repository, upstream index status, and retained evidence path in one actionable diagnostic.
+- `scripts/run_test_material_benchmarks.py:5342` (BLE001): Persist extension failures uniformly while the logger keeps concise diagnostics for expected prerequisites and tracebacks for unexpected faults.
 - `scripts/clang_reference_facts.py:624` (C901): The reference normalizer applies one physical ownership policy across declaration, type, field and call categories.
 - `scripts/clang_reference_facts.py:804` (C901, PLR0912): The nested AST visitor keeps lexical owner and callable stacks together with the corresponding source-range checks.
 - `scripts/clang_reference_facts.py:1372` (C901, PLR0912): Profile input validation checks each source, dependency, compiler, resource and receipt binding before capture or reuse.

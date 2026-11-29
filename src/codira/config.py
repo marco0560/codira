@@ -77,6 +77,7 @@ from codira.config_models import (
     PluginsConfig as PluginsConfig,
     ProfileName as ProfileName,
     QueryDaemonConfig as QueryDaemonConfig,
+    RepositoryScopeConfig as RepositoryScopeConfig,
 )
 from codira.config_toml import (
     _comment_default_config_values as _comment_default_config_values,
@@ -1129,6 +1130,7 @@ def _config_from_mapping(
     index = cast("Mapping[str, object]", value["index"])
     concurrency = cast("Mapping[str, object]", index["concurrency"])
     coverage = cast("Mapping[str, object]", index["coverage"])
+    repository_scope = cast("Mapping[str, object]", value["repository_scope"])
     daemon = cast("Mapping[str, object]", value["daemon"])
     query_daemon = cast("Mapping[str, object]", value["query_daemon"])
     return CodiraConfig(
@@ -1201,6 +1203,20 @@ def _config_from_mapping(
             exclude_suffixes=tuple(
                 str(item).strip().lower()
                 for item in cast("list[object]", coverage["exclude_suffixes"])
+            ),
+        ),
+        repository_scope=RepositoryScopeConfig(
+            include_tracked_paths=tuple(
+                str(item).strip()
+                for item in cast(
+                    "list[object]", repository_scope["include_tracked_paths"]
+                )
+            ),
+            include_tracked_file_symlinks=cast(
+                "bool", repository_scope["include_tracked_file_symlinks"]
+            ),
+            include_all_tracked_analyzer_paths=cast(
+                "bool", repository_scope["include_all_tracked_analyzer_paths"]
             ),
         ),
         daemon=DaemonConfig(

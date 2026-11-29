@@ -47,6 +47,26 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
 LOGGER = logging.getLogger(__name__)
+EXPECTED_INVALID_FIXTURE_CATALOG = (
+    Path(__file__).resolve().parents[1]
+    / "docs/process/test-material-expected-invalid-fixtures-v1.json"
+)
+
+ANALYZER_INVENTORY_PROBE = """
+import json
+import sys
+from pathlib import Path
+from codira.config import effective_config_cache, override_repo_config_path
+from codira.registry import active_language_analyzers
+root, config = Path(sys.argv[1]), Path(sys.argv[2])
+with override_repo_config_path(config), effective_config_cache():
+    analyzers = active_language_analyzers(root=root)
+print(json.dumps([
+    {"name": analyzer.name, "version": analyzer.version,
+     "discovery_globs": list(analyzer.discovery_globs)}
+    for analyzer in sorted(analyzers, key=lambda item: item.name)
+], sort_keys=True))
+"""
 
 SUCCESS_STATUSES = frozenset({"passed", "empty"})
 PARTIAL_STATUSES = frozenset({"partial", "partial_empty"})
@@ -691,6 +711,12 @@ def has_analysis_failures(indexed: dict[str, Any]) -> bool:
     bool
         Whether explicit indexing would retry a recorded source failure.
     """
+    fixture_status = indexed.get("expected_invalid_fixture_status")
+    if (
+        isinstance(fixture_status, dict)
+        and fixture_status.get("eligibility") == "eligible"
+    ):
+        return False
     coverage = indexed.get("index_coverage", {})
     return bool(
         coverage.get("partial")
@@ -1121,6 +1147,1031 @@ def classify_index(payload: dict[str, Any], exit_code: int) -> dict[str, Any] | 
             "timing_valid": False,
         }
     return None
+
+
+def expected_invalid_fixtures(repo: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """Map declared invalid fixtures by their corpus-relative source path.
+
+    Parameters
+    ----------
+    repo : dict
+        Pinned repository manifest entry.
+
+    Returns
+    -------
+    dict[str, dict[str, str]]
+        Fixture declarations keyed by normalized relative path.
+    """
+    entries = repo.get("expected_invalid_files", [])
+    if not isinstance(entries, list):
+        reject(f"expected_invalid_files must be a list for {repo.get('label', '?')}")
+    fixtures: dict[str, dict[str, str]] = {}
+    root = Path(repo["path"]).resolve()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {
+            "path",
+            "sha256",
+            "analyzer_name",
+            "error_type",
+            "diagnostic",
+        }:
+            reject("invalid expected-invalid fixture declaration")
+        relative = entry["path"]
+        if (
+            not isinstance(relative, str)
+            or not relative
+            or "\\" in relative
+            or Path(relative).is_absolute()
+            or ".." in Path(relative).parts
+            or relative in fixtures
+        ):
+            reject(
+                "expected-invalid fixture path must be unique and repository-relative"
+            )
+        source = root / relative
+        if (
+            source.is_symlink()
+            or not source.is_file()
+            or not source.resolve().is_relative_to(root)
+        ):
+            reject(
+                f"expected-invalid fixture is not a regular repository file: {relative}"
+            )
+        expected_digest = entry["sha256"]
+        if (
+            not isinstance(expected_digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+            or digest(source) != expected_digest
+        ):
+            reject(f"expected-invalid fixture source digest mismatch: {relative}")
+        if not all(
+            isinstance(entry[field], str) and entry[field]
+            for field in ("analyzer_name", "error_type", "diagnostic")
+        ):
+            reject(
+                f"expected-invalid fixture requires analyzer, error type and diagnostic: {relative}"
+            )
+        fixtures[relative] = entry
+    return fixtures
+
+
+def load_expected_invalid_fixture_catalog() -> tuple[dict[str, Any], str]:
+    """Load and verify reviewed fixture declarations against retained receipts.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    tuple[dict, str]
+        Parsed v1 declaration and its SHA-256 digest.
+
+    Raises
+    ------
+    ValueError
+        If the declaration, source manifest, config, receipt or failure differs.
+    """
+    catalog_path = EXPECTED_INVALID_FIXTURE_CATALOG
+    catalog = json.loads(catalog_path.read_text())
+    if catalog.get("schema_version") != 1:
+        reject("unsupported expected-invalid fixture declaration schema")
+    reference = catalog.get("reference_evidence", {})
+    repo_root = Path(__file__).resolve().parents[1]
+    reference_manifest = repo_root / reference.get("manifest", "")
+    run_identity = repo_root / reference.get("run_identity", "")
+    if digest(reference_manifest) != reference.get("manifest_sha256") or digest(
+        run_identity
+    ) != reference.get("run_identity_sha256"):
+        reject("expected-invalid reference manifest or run identity changed")
+    reference_spec = json.loads(reference_manifest.read_text())
+    identity = json.loads(run_identity.read_text())
+    for fixture in catalog.get("fixtures", []):
+        repo = next(
+            (
+                item
+                for item in reference_spec["repositories"]
+                if item["label"] == fixture["repository"]
+            ),
+            None,
+        )
+        if repo is None or repo["revision"] != fixture["revision"]:
+            reject("expected-invalid fixture corpus revision changed")
+        config_path = fixture["observed_config"]["path"]
+        config_digest = fixture["observed_config"]["sha256"]
+        if (
+            identity.get("configs", {}).get(config_path) != config_digest
+            or digest(reference_manifest.parent / config_path) != config_digest
+        ):
+            reject("expected-invalid fixture reference configuration changed")
+        receipt = repo_root / fixture["failure_receipt"]["path"]
+        if digest(receipt) != fixture["failure_receipt"]["sha256"]:
+            reject("expected-invalid fixture failure receipt changed")
+        payload = json.loads(receipt.read_text())
+        source_root = Path(repo["path"]).resolve()
+        source = source_root / fixture["path"]
+        if (
+            source.is_symlink()
+            or not source.is_file()
+            or digest(source) != fixture["sha256"]
+        ):
+            reject(f"expected-invalid fixture source changed: {fixture['path']}")
+        matching_failure = next(
+            (
+                failure
+                for failure in payload.get("failures", [])
+                if isinstance(failure, dict)
+                and failure.get("path")
+                == str((source_root / fixture["path"]).resolve())
+            ),
+            None,
+        )
+        if (
+            matching_failure is None
+            or matching_failure.get("analyzer_name") != fixture["analyzer_name"]
+            or matching_failure.get("error_type") != fixture["error_type"]
+            or normalized_fixture_diagnostic(
+                str(matching_failure.get("reason", "")), source_root
+            )
+            != fixture["diagnostic"]
+        ):
+            reject(f"expected-invalid fixture receipt mismatch: {fixture['path']}")
+    return catalog, digest(catalog_path)
+
+
+def tracked_source_scope_record(repo: dict[str, Any]) -> dict[str, Any]:
+    """Derive tracked excluded-tree prefixes and pin the full Git path inventory.
+
+    Parameters
+    ----------
+    repo : dict
+        Pinned repository manifest entry.
+
+    Returns
+    -------
+    dict
+        Scope prefixes, tracked-path inventory, revision and inventory digest.
+    """
+    from codira.repository_scope import discover_tracked_source_scope
+
+    root = Path(repo["path"]).resolve()
+    git = shutil.which("git") or "/usr/bin/git"
+    head = subprocess.check_output(
+        [git, "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    if head != repo["revision"]:
+        reject(f"repository scope revision mismatch: {repo['label']}")
+    if subprocess.check_output(
+        [git, "-C", str(root), "status", "--porcelain", "--untracked-files=all"],
+        text=True,
+    ).strip():
+        reject(f"repository scope requires a clean pinned checkout: {repo['label']}")
+    tracked_bytes = subprocess.check_output(
+        [git, "-C", str(root), "ls-files", "--cached", "-z"]
+    )
+    try:
+        tracked_paths = [
+            path.decode("utf-8") for path in tracked_bytes.split(b"\0") if path
+        ]
+    except UnicodeDecodeError as error:
+        reject(f"tracked path inventory is not UTF-8 for {repo['label']}: {error}")
+    scope = discover_tracked_source_scope(root, include_tracked_file_symlinks=True)
+    record = {
+        "repository": repo["label"],
+        "revision": head,
+        "tracked_path_count": len(tracked_paths),
+        "tracked_path_inventory_sha256": hashlib.sha256(tracked_bytes).hexdigest(),
+        "tracked_paths": tracked_paths,
+        "include_tracked_paths": list(scope.include_tracked_paths),
+        "include_tracked_file_symlinks": scope.include_tracked_file_symlinks,
+        "include_all_tracked_analyzer_paths": True,
+    }
+    if repo["label"] == "rust-zed":
+        record["jsonl_scope"] = zed_jsonl_scope_record(root, head)
+    return record
+
+
+def zed_jsonl_scope_record(root: Path, revision: str) -> dict[str, str]:
+    """Verify the pinned Zed line-record reader and its matching fixture path.
+
+    Parameters
+    ----------
+    root : pathlib.Path
+        Pinned Zed checkout.
+    revision : str
+        Manifest-pinned Git revision.
+
+    Returns
+    -------
+    dict of str to str
+        Narrow path rule and source/sample digests that justify it.
+    """
+    evidence_path = "crates/vim/src/test/neovim_connection.rs"
+    sample_path = "crates/vim/test_data/test_a.json"
+    pattern = "**/crates/vim/test_data/*.json"
+    evidence = root / evidence_path
+    sample = root / sample_path
+    lines = evidence.read_text(encoding="utf-8").splitlines()
+    cited_lines = "\n".join(lines[476:509])
+    if (
+        "for line in json.lines()" not in cited_lines
+        or "serde_json::from_str(line)" not in cited_lines
+    ):
+        reject("pinned Zed JSON Lines evidence no longer matches the reviewed reader")
+    if not sample.match(pattern) or not sample.is_file():
+        reject("pinned Zed JSON Lines sample does not match its configured path rule")
+    return {
+        "revision": revision,
+        "pattern": pattern,
+        "evidence_path": evidence_path,
+        "evidence_lines": "477-509",
+        "evidence_sha256": digest(evidence),
+        "sample_path": sample_path,
+        "sample_sha256": digest(sample),
+    }
+
+
+def prepare_tracked_source_scope(
+    spec: dict[str, Any], destination: Path, documents: dict[str, str]
+) -> None:
+    """Pin tracked-source scope and enable it in every generated profile config.
+
+    Parameters
+    ----------
+    spec : dict
+        Fresh campaign manifest being prepared.
+    destination : pathlib.Path
+        Output directory for the manifest and inventory receipts.
+    documents : dict[str, str]
+        Mutable profile configuration contents keyed by output-relative path.
+
+    Returns
+    -------
+    None
+        Configs and manifest carry source revision and complete inventory hashes.
+    """
+    if not all(
+        isinstance(repo.get("path"), str) and isinstance(repo.get("revision"), str)
+        for repo in spec["repositories"]
+    ):
+        return
+    inventory: dict[str, dict[str, Any]] = {}
+    for repo in spec["repositories"]:
+        record = tracked_source_scope_record(repo)
+        paths = record.pop("tracked_paths")
+        inventory_path = Path("source-scope") / f"{repo['label']}.json"
+        inventory_payload = {**record, "tracked_paths": paths}
+        content = json.dumps(inventory_payload, indent=2, sort_keys=True) + "\n"
+        write(destination / inventory_path, inventory_payload)
+        record["inventory_path"] = inventory_path.as_posix()
+        record["inventory_sha256"] = hashlib.sha256(content.encode()).hexdigest()
+        config_digests: dict[str, str] = {}
+        for profile, relative in repo["configs"].items():
+            document = tomlkit.parse(documents[relative])
+            scope = document.setdefault("repository_scope", tomlkit.table())
+            scope["include_tracked_paths"] = record["include_tracked_paths"]
+            scope["include_tracked_file_symlinks"] = record[
+                "include_tracked_file_symlinks"
+            ]
+            scope["include_all_tracked_analyzer_paths"] = record[
+                "include_all_tracked_analyzer_paths"
+            ]
+            jsonl_scope = record.get("jsonl_scope")
+            if isinstance(jsonl_scope, dict):
+                plugins = document.setdefault("plugins", tomlkit.table())
+                json_config = plugins.setdefault("analyzer-json", tomlkit.table())
+                jsonl_paths = list(json_config.get("jsonl_paths", []))
+                json_config["jsonl_paths"] = sorted(
+                    set(jsonl_paths + [jsonl_scope["pattern"]])
+                )
+            serialized = tomlkit.dumps(document)
+            documents[relative] = serialized
+            config_digests[profile] = hashlib.sha256(
+                serialized.encode("utf-8")
+            ).hexdigest()
+        repo["repository_scope_config_sha256"] = config_digests
+        inventory[repo["label"]] = record
+    spec["repository_scope_inventory"] = inventory
+
+
+def validate_tracked_source_scope(manifest: Path, spec: dict[str, Any]) -> None:
+    """Verify pinned tracked-source inventories and generated scope settings.
+
+    Parameters
+    ----------
+    manifest : pathlib.Path
+        Prepared campaign manifest.
+    spec : dict
+        Parsed manifest contents.
+
+    Returns
+    -------
+    None
+        Changed revisions, path inventories, prefixes or config hashes are rejected.
+    """
+    inventory = spec.get("repository_scope_inventory")
+    if inventory is None:
+        return
+    for repo in spec["repositories"]:
+        record = inventory.get(repo["label"])
+        if not isinstance(record, dict):
+            reject(f"missing tracked-source scope inventory: {repo['label']}")
+        path = manifest.parent / record["inventory_path"]
+        if digest(path) != record.get("inventory_sha256"):
+            reject(f"tracked-source inventory digest mismatch: {repo['label']}")
+        saved = json.loads(path.read_text())
+        current = tracked_source_scope_record(repo)
+        if (
+            saved != {**current, "tracked_paths": current.pop("tracked_paths")}
+            or record.get("revision") != repo["revision"]
+            or record.get("tracked_path_inventory_sha256")
+            != saved.get("tracked_path_inventory_sha256")
+            or repo.get("repository_scope_config_sha256")
+            != {
+                profile: digest(manifest.parent / config)
+                for profile, config in repo["configs"].items()
+            }
+        ):
+            reject(f"tracked-source scope changed: {repo['label']}")
+        for config_path in repo["configs"].values():
+            config = tomllib.loads((manifest.parent / config_path).read_text())
+            scope = config.get("repository_scope", {})
+            if (
+                scope.get("include_tracked_paths") != record["include_tracked_paths"]
+                or scope.get("include_tracked_file_symlinks")
+                is not record["include_tracked_file_symlinks"]
+                or scope.get("include_all_tracked_analyzer_paths")
+                is not record["include_all_tracked_analyzer_paths"]
+            ):
+                reject(f"tracked-source scope config mismatch: {repo['label']}")
+            jsonl_scope = record.get("jsonl_scope")
+            if isinstance(jsonl_scope, dict) and jsonl_scope[
+                "pattern"
+            ] not in config.get("plugins", {}).get("analyzer-json", {}).get(
+                "jsonl_paths", []
+            ):
+                reject(f"reviewed JSON Lines path rule missing: {repo['label']}")
+
+
+def prepare_expected_invalid_fixture_declarations(
+    spec: dict[str, Any], destination: Path
+) -> None:
+    """Bind applicable reviewed fixture declarations to a fresh manifest.
+
+    Parameters
+    ----------
+    spec : dict
+        New campaign manifest being prepared.
+    destination : pathlib.Path
+        Directory containing the new manifest and copied configurations.
+
+    Returns
+    -------
+    None
+        Matching fixture records and plan configuration digests are added.
+    """
+    catalog, catalog_digest = load_expected_invalid_fixture_catalog()
+    codira_root = Path(
+        spec.get("codira_root", Path(__file__).resolve().parents[1])
+    ).resolve()
+    try:
+        catalog_relative_path = EXPECTED_INVALID_FIXTURE_CATALOG.resolve().relative_to(
+            codira_root
+        )
+    except ValueError:
+        catalog_relative_path = EXPECTED_INVALID_FIXTURE_CATALOG.resolve()
+    spec["expected_invalid_fixture_catalog"] = {
+        "path": str(catalog_relative_path),
+        "sha256": catalog_digest,
+        "schema_version": catalog["schema_version"],
+    }
+    for repo in spec["repositories"]:
+        cases = [
+            fixture
+            for fixture in catalog["fixtures"]
+            if fixture["repository"] == repo["label"]
+        ]
+        if not cases:
+            continue
+        if any(fixture["revision"] != repo["revision"] for fixture in cases):
+            reject(f"expected-invalid fixture revision mismatch: {repo['label']}")
+        declarations = [
+            {
+                key: fixture[key]
+                for key in (
+                    "path",
+                    "sha256",
+                    "analyzer_name",
+                    "error_type",
+                    "diagnostic",
+                )
+            }
+            for fixture in cases
+        ]
+        existing = repo.get("expected_invalid_files", [])
+        if existing and existing != declarations:
+            reject(f"conflicting expected-invalid declarations: {repo['label']}")
+        repo["expected_invalid_files"] = declarations
+        repo["expected_invalid_fixture_context"] = {
+            "schema_version": catalog["schema_version"],
+            "catalog_sha256": catalog_digest,
+            "corpus_revision": repo["revision"],
+            "plan_config_sha256": {
+                profile: digest(destination / relative)
+                for profile, relative in repo["configs"].items()
+            },
+        }
+
+
+def validate_expected_invalid_fixture_context(
+    manifest: Path, spec: dict[str, Any], repo: dict[str, Any]
+) -> None:
+    """Verify fixture provenance and config pins carried by a prepared plan.
+
+    Parameters
+    ----------
+    manifest : pathlib.Path
+        Prepared manifest being validated.
+    spec : dict
+        Parsed manifest contents.
+    repo : dict
+        Repository record with its fixture declarations and context.
+
+    Returns
+    -------
+    None
+        Invalid or stale fixture provenance raises a diagnostic exception.
+    """
+    entries = repo.get("expected_invalid_files", [])
+    context = repo.get("expected_invalid_fixture_context")
+    if not entries:
+        return
+    catalog_ref = spec.get("expected_invalid_fixture_catalog")
+    if not isinstance(context, dict) or not isinstance(catalog_ref, dict):
+        reject("expected-invalid fixtures require generated provenance context")
+    catalog_path = Path(spec["codira_root"]) / catalog_ref["path"]
+    if digest(catalog_path) != catalog_ref["sha256"]:
+        reject("expected-invalid fixture catalog digest mismatch")
+    if (
+        context.get("schema_version") != catalog_ref["schema_version"]
+        or context.get("catalog_sha256") != catalog_ref["sha256"]
+        or context.get("corpus_revision") != repo["revision"]
+        or context.get("plan_config_sha256")
+        != {
+            profile: digest(manifest.parent / relative)
+            for profile, relative in repo["configs"].items()
+        }
+    ):
+        reject(f"expected-invalid fixture context changed: {repo['label']}")
+    catalog, _ = load_expected_invalid_fixture_catalog()
+    canonical = [
+        {
+            key: fixture[key]
+            for key in ("path", "sha256", "analyzer_name", "error_type", "diagnostic")
+        }
+        for fixture in catalog["fixtures"]
+        if fixture["repository"] == repo["label"]
+    ]
+    if entries != canonical:
+        reject(f"expected-invalid fixture declarations changed: {repo['label']}")
+
+
+def normalized_fixture_diagnostic(reason: str, repository_root: Path) -> str:
+    """Normalize an exact parser diagnostic without loosening its wording.
+
+    Parameters
+    ----------
+    reason : str
+        Diagnostic returned by the analyzer.
+    repository_root : pathlib.Path
+        Pinned source root whose absolute prefix may appear in the diagnostic.
+
+    Returns
+    -------
+    str
+        Diagnostic with only the absolute repository prefix replaced.
+    """
+    return reason.replace(str(repository_root.resolve()), "{repository}")
+
+
+def logical_repository_path(raw_path: str, repository_root: Path) -> str | None:
+    """Return a lexical in-root path while separately checking its resolved target.
+
+    Parameters
+    ----------
+    raw_path : str
+        Absolute or repository-relative diagnostic path.
+    repository_root : pathlib.Path
+        Source root associated with the index response.
+
+    Returns
+    -------
+    str or None
+        Repository-relative logical path, preserving symlink aliases, or None
+        when the path escapes the repository.
+    """
+    root_lexical = Path(os.path.normpath(str(repository_root.absolute())))
+    root_resolved = repository_root.resolve()
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = root_lexical / candidate
+    candidate_lexical = Path(os.path.normpath(str(candidate.absolute())))
+    try:
+        relative = candidate_lexical.relative_to(root_lexical)
+    except ValueError:
+        try:
+            relative = candidate_lexical.relative_to(root_resolved)
+        except ValueError:
+            return None
+    try:
+        if not candidate_lexical.resolve(strict=False).is_relative_to(root_resolved):
+            return None
+    except OSError:
+        return None
+    return relative.as_posix()
+
+
+def extensionless_source_may_be_supported(path: Path, analyzers: list[Any]) -> bool:
+    """Fail closed for readable shebangs that may route to active analyzers.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Logical source path reported by index coverage.
+    analyzers : list
+        Active analyzer inventory with names and discovery globs.
+
+    Returns
+    -------
+    bool
+        Whether the file has a recognized active-language shebang or cannot be
+        classified safely. Extensionless files without a shebang are treated as
+        demonstrably non-source for this routing check.
+    """
+    try:
+        with path.open("rb") as source:
+            first_line = source.readline(4096)
+    except OSError:
+        return True
+    if not first_line.startswith(b"#!"):
+        return False
+    from codira.plugin_config import shebang_interpreter
+
+    interpreter = shebang_interpreter(path)
+    if interpreter is None:
+        return True
+    language = (
+        "python"
+        if interpreter.startswith(("python", "pypy"))
+        else "bash"
+        if interpreter in {"bash", "sh", "dash"}
+        else "javascript"
+        if interpreter in {"node", "nodejs", "bun"}
+        else None
+    )
+    if language is None:
+        return True
+    return any(
+        isinstance(analyzer, dict) and analyzer.get("name") == language
+        for analyzer in analyzers
+    )
+
+
+def match_expected_coverage_diagnostics(
+    issues: list[Any],
+    analyzers: list[Any] | None,
+    fixtures: dict[str, dict[str, str]],
+    repository_root: Path,
+    verified_failure_paths: set[str] | None = None,
+) -> list[dict[str, str]] | None:
+    """Match every analysis-relevant coverage issue against pinned fixtures.
+
+    Parameters
+    ----------
+    issues : list
+        Raw index coverage issue records.
+    analyzers : list or None
+        Authoritative analyzer discovery-glob declarations, when present.
+    fixtures : dict[str, dict[str, str]]
+        Source-verified expected-invalid declarations keyed by relative path.
+    repository_root : pathlib.Path
+        Root used to normalize paths and diagnostics.
+    verified_failure_paths : set of str or None, optional
+        Fixture paths whose analyzer and error type were verified in the index
+        failure rows; only those rows may omit that metadata in coverage issues.
+
+    Returns
+    -------
+    list of dict or None
+        Exact fixture diagnostics, or ``None`` if any issue is unexpected.
+    """
+    discovery_globs = [
+        glob
+        for analyzer in (analyzers or [])
+        if isinstance(analyzer, dict)
+        for glob in analyzer.get("discovery_globs", [])
+        if isinstance(glob, str)
+    ]
+    matched: list[dict[str, str]] = []
+    for row in issues:
+        if not isinstance(row, dict):
+            return None
+        reason = str(row.get("reason", ""))
+        if not isinstance(row.get("path"), str):
+            return None
+        relative = logical_repository_path(row["path"], repository_root)
+        if relative is None:
+            return None
+        if (
+            reason
+            == "no registered analyzer accepts this file type/content combination"
+        ):
+            if not discovery_globs:
+                return None
+            absolute_path = repository_root.resolve() / relative
+            candidates = (
+                absolute_path,
+                Path(relative),
+                Path(Path(relative).name),
+            )
+            try:
+                matched_glob = any(
+                    candidate.match(pattern)
+                    for candidate in candidates
+                    for pattern in discovery_globs
+                )
+            except (OSError, ValueError):
+                return None
+            if not matched_glob:
+                if not Path(relative).suffix and extensionless_source_may_be_supported(
+                    absolute_path, analyzers or []
+                ):
+                    return None
+                continue
+            return None
+        fixture = fixtures.get(relative)
+        # Coverage-only parser recovery rows must carry the same analyzer and
+        # error type as the reviewed declaration. A path and message alone do
+        # not establish which analyzer produced the diagnostic.
+        if fixture is None:
+            return None
+        if relative not in (verified_failure_paths or set()) and (
+            row.get("analyzer_name") != fixture["analyzer_name"]
+            or row.get("error_type") != fixture["error_type"]
+        ):
+            return None
+        diagnostic = (
+            reason.removeprefix("analysis failed: ")
+            if reason.startswith("analysis failed: ")
+            else reason
+        )
+        if (
+            fixture is None
+            or normalized_fixture_diagnostic(diagnostic, repository_root)
+            != fixture["diagnostic"]
+        ):
+            return None
+        matched.append({**fixture, "reason": reason})
+    return matched
+
+
+def collect_active_analyzer_inventory(
+    repository_root: Path,
+    config: Path,
+    environment: dict[str, str],
+    revision: str,
+    profile: str,
+) -> dict[str, Any]:
+    """Read active analyzer globs under the exact generated config and env.
+
+    Parameters
+    ----------
+    repository_root : pathlib.Path
+        Pinned source checkout used by the index stage.
+    config : pathlib.Path
+        Generated profile config passed to workspace registration.
+    environment : dict of str to str
+        Isolated campaign environment for the matching profile.
+    revision : str
+        Pinned source revision.
+    profile : str
+        Generated profile identity.
+
+    Returns
+    -------
+    dict
+        Capability inventory bound to config, environment profile and source
+        revision, or a fail-closed error receipt.
+    """
+    config_digest = digest(config)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                ANALYZER_INVENTORY_PROBE,
+                str(repository_root),
+                str(config),
+            ],
+            capture_output=True,
+            check=False,
+            env=environment,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            return {
+                "status": "failed",
+                "reason": "active analyzer inventory probe failed",
+                "exit_code": result.returncode,
+                "config_sha256": config_digest,
+                "revision": revision,
+                "profile": profile,
+            }
+        analyzers = json.loads(result.stdout)
+        if not isinstance(analyzers, list) or not analyzers:
+            return {
+                "status": "failed",
+                "reason": "active analyzer inventory probe returned no analyzers",
+                "config_sha256": config_digest,
+                "revision": revision,
+                "profile": profile,
+            }
+        for analyzer in analyzers:
+            if (
+                not isinstance(analyzer, dict)
+                or not isinstance(analyzer.get("name"), str)
+                or not isinstance(analyzer.get("version"), str)
+                or not isinstance(analyzer.get("discovery_globs"), list)
+                or not analyzer["discovery_globs"]
+                or not all(
+                    isinstance(glob, str) for glob in analyzer["discovery_globs"]
+                )
+            ):
+                return {
+                    "status": "failed",
+                    "reason": "active analyzer inventory probe returned an invalid row",
+                    "config_sha256": config_digest,
+                    "revision": revision,
+                    "profile": profile,
+                }
+        payload = {
+            "status": "passed",
+            "revision": revision,
+            "profile": profile,
+            "config_sha256": config_digest,
+            "analyzers": analyzers,
+        }
+        payload["sha256"] = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+    except (
+        OSError,
+        subprocess.TimeoutExpired,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
+        return {
+            "status": "failed",
+            "reason": f"active analyzer inventory unavailable: {type(exc).__name__}",
+            "config_sha256": config_digest,
+            "revision": revision,
+            "profile": profile,
+        }
+    else:
+        return payload
+
+
+def analyzer_inventory_matches_manifest(
+    inventory: dict[str, Any] | None, repo: dict[str, Any]
+) -> bool:
+    """Check inventory source/config identity against the prepared manifest.
+
+    Parameters
+    ----------
+    inventory : dict or None
+        Collected active analyzer capabilities.
+    repo : dict
+        Pinned repository manifest entry.
+
+    Returns
+    -------
+    bool
+        Whether this inventory belongs to the exact prepared revision and config.
+    """
+    if not isinstance(inventory, dict) or inventory.get("status") != "passed":
+        return False
+    context = repo.get("expected_invalid_fixture_context")
+    config_digests = (
+        context.get("plan_config_sha256") if isinstance(context, dict) else None
+    )
+    profile = inventory.get("profile")
+    return (
+        inventory.get("revision") == repo.get("revision")
+        and isinstance(config_digests, dict)
+        and isinstance(profile, str)
+        and inventory.get("config_sha256") == config_digests.get(profile)
+    )
+
+
+def accept_expected_invalid_index(
+    sample: dict[str, Any],
+    repo: dict[str, Any],
+    repository_root: Path,
+    analyzer_inventory: dict[str, Any] | None = None,
+) -> None:
+    """Classify only exact pinned deliberate-invalid source failures as expected.
+
+    Parameters
+    ----------
+    sample : dict
+        Classified structural-index sample with retained raw diagnostics.
+    repo : dict
+        Pinned repository manifest entry.
+    repository_root : pathlib.Path
+        Source root associated with the sample's configured workspace.
+    analyzer_inventory : dict or None, optional
+        Active analyzer names and discovery globs collected under the exact
+        generated profile config; required to classify unsupported path issues.
+
+    Returns
+    -------
+    None
+        Exact declared failures are recorded in separate eligibility metadata;
+        raw status, diagnostics and coverage counts remain unchanged.
+    """
+    if sample.get("status") != "partial":
+        return
+    sample.pop("expected_invalid_fixture_status", None)
+    failures = sample.get("analysis_failures", [])
+    coverage = sample.get("index_coverage")
+    if not isinstance(failures, list) or not isinstance(coverage, dict):
+        return
+    fixtures = expected_invalid_fixtures(repo)
+    if not fixtures:
+        return
+    matched_failures: list[dict[str, str]] = []
+    for failure in failures:
+        if not isinstance(failure, dict) or not isinstance(failure.get("path"), str):
+            return
+        relative = logical_repository_path(failure["path"], repository_root)
+        if relative is None:
+            return
+        fixture = fixtures.get(relative)
+        if (
+            fixture is None
+            or failure.get("analyzer_name") != fixture["analyzer_name"]
+            or failure.get("error_type") != fixture["error_type"]
+            or normalized_fixture_diagnostic(
+                str(failure.get("reason", "")), repository_root
+            )
+            != fixture["diagnostic"]
+        ):
+            return
+        matched_failures.append({**fixture, "reason": str(failure.get("reason", ""))})
+    payload: dict[str, Any] = {}
+    stdout = sample.get("stdout")
+    if isinstance(stdout, str):
+        try:
+            payload = json.loads(Path(stdout).read_text())
+        except (OSError, ValueError):
+            return
+    issues = payload.get("coverage_issues", sample.get("coverage_issues", []))
+    if not isinstance(issues, list):
+        return
+    inventory_is_valid = analyzer_inventory_matches_manifest(analyzer_inventory, repo)
+    analyzers = (
+        analyzer_inventory["analyzers"]
+        if inventory_is_valid and analyzer_inventory is not None
+        else None
+    )
+    matched_diagnostics = match_expected_coverage_diagnostics(
+        issues,
+        analyzers,
+        fixtures,
+        repository_root,
+        {item["path"] for item in matched_failures},
+    )
+    observed_paths = set(coverage.get("failed_paths", []))
+    matched_paths = {item["path"] for item in matched_failures}
+    raw_failure_match = (
+        len(matched_failures) != coverage.get("failed_file_count")
+        or observed_paths != matched_paths
+        or not matched_failures
+        and not matched_diagnostics
+    )
+    if raw_failure_match:
+        return
+    sample["expected_invalid_fixture_status"] = {
+        "matched_failures": matched_failures,
+        "matched_diagnostics": matched_diagnostics,
+        "eligibility": "eligible" if matched_diagnostics is not None else "ineligible",
+        "ineligibility_reason": None
+        if matched_diagnostics is not None
+        else "unmatched coverage issue or missing analyzer capability inventory",
+        "analyzer_inventory_sha256": analyzer_inventory.get("sha256")
+        if inventory_is_valid and analyzer_inventory is not None
+        else None,
+        "config_sha256": analyzer_inventory.get("config_sha256")
+        if inventory_is_valid and analyzer_inventory is not None
+        else None,
+    }
+
+
+def annotate_expected_cov_diagnostics(
+    sample: dict[str, Any], repo: dict[str, Any], repository_root: Path
+) -> None:
+    """Annotate exact expected-invalid rows from a retained ``cov`` response.
+
+    Parameters
+    ----------
+    sample : dict
+        Classified coverage-command sample retaining its stdout path.
+    repo : dict
+        Pinned repository manifest entry.
+    repository_root : pathlib.Path
+        Source root associated with the sample.
+
+    Returns
+    -------
+    None
+        Exact path and diagnostic matches are attached; other rows remain raw.
+    """
+    stdout = sample.get("stdout")
+    if not isinstance(stdout, str):
+        return
+    try:
+        payload = json.loads(Path(stdout).read_text())
+    except (OSError, ValueError):
+        return
+    fixtures = expected_invalid_fixtures(repo)
+    expected: list[dict[str, str]] = []
+    for row in payload.get("results", []):
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+            continue
+        relative = logical_repository_path(row["path"], repository_root)
+        if relative is None:
+            continue
+        fixture = fixtures.get(relative)
+        reason = str(row.get("reason", ""))
+        diagnostic = (
+            reason.removeprefix("analysis failed: ")
+            if reason.startswith("analysis failed: ")
+            else reason
+        )
+        if (
+            fixture is not None
+            and fixture["error_type"]
+            and normalized_fixture_diagnostic(diagnostic, repository_root)
+            == fixture["diagnostic"]
+        ):
+            expected.append(fixture)
+    if expected:
+        sample["expected_invalid_diagnostics"] = expected
+
+
+def annotate_expected_fixture_sample(
+    sample: dict[str, Any],
+    spec: dict[str, Any],
+    key: str,
+    argv: list[str],
+    analyzer_inventory: dict[str, Any] | None = None,
+) -> None:
+    """Apply the manifest's exact invalid-fixture policy to one sample.
+
+    Parameters
+    ----------
+    sample : dict
+        Classified command sample retaining raw output paths.
+    spec : dict
+        Pinned campaign manifest.
+    key : str
+        Stage identity, including profile and repository labels.
+    argv : list[str]
+        Command arguments used for this sample.
+    analyzer_inventory : dict or None, optional
+        Active analyzer capabilities collected under this member's generated
+        config and campaign environment.
+
+    Returns
+    -------
+    None
+        Supported fixture evidence is annotated on the retained sample.
+    """
+    stage_parts = key.split("/", 2)
+    if len(stage_parts) != 3 or not isinstance(spec.get("repositories"), list):
+        return
+    repo = next(
+        (entry for entry in spec["repositories"] if entry["label"] == stage_parts[1]),
+        None,
+    )
+    if repo is None:
+        return
+    repository_root = Path(repo["path"])
+    if argv[1:2] == ["index"] and "--full" in argv:
+        accept_expected_invalid_index(sample, repo, repository_root, analyzer_inventory)
+    elif argv[1:2] == ["cov"]:
+        annotate_expected_cov_diagnostics(sample, repo, repository_root)
 
 
 def memory_summary(results: list[dict[str, Any]]) -> dict[str, object]:
@@ -1687,6 +2738,8 @@ class Campaign:
         self.codira = str(Path(sys.executable).with_name("codira"))
         self.results: list[dict[str, Any]] = []
         self.member_coverage: dict[str, dict[str, Any]] = {}
+        self.member_expected_invalid_fixture_status: dict[str, dict[str, Any]] = {}
+        self.member_analyzer_inventory: dict[str, dict[str, Any]] = {}
         self.embedding_ready: dict[str, bool] = {}
         self.requires_embeddings: dict[str, bool] = {}
 
@@ -1779,6 +2832,89 @@ class Campaign:
             for path in sorted(directory.glob("*.jsonl"))
         ]
 
+    def inherit_expected_fixture_status(
+        self, sample: dict[str, Any], argv: list[str]
+    ) -> None:
+        """Carry validated fixture eligibility to an unchanged incremental read.
+
+        Parameters
+        ----------
+        sample : dict
+            Classified incremental index response.
+        argv : list[str]
+            Exact command arguments including the isolated workspace name.
+
+        Returns
+        -------
+        None
+            Eligibility is inherited only for the already-pinned failure paths.
+        """
+        if argv[1:2] != ["index"] or "--full" in argv or "--workspace" not in argv:
+            return
+        workspace = argv[argv.index("--workspace") + 1]
+        prior = self.member_expected_invalid_fixture_status.get(workspace)
+        if not isinstance(prior, dict) or prior.get("eligibility") != "eligible":
+            return
+        if sample.get("status") not in PARTIAL_STATUSES or sample.get(
+            "analysis_failures"
+        ):
+            return
+        coverage = sample.get("index_coverage", {})
+        if not isinstance(coverage, dict) or coverage.get("issue_count") != 0:
+            return
+        expected_paths = {item["path"] for item in prior.get("matched_failures", [])}
+        observed_paths = set(coverage.get("failed_paths", []))
+        if observed_paths <= expected_paths and coverage.get(
+            "failed_file_count", 0
+        ) in {0, len(expected_paths)}:
+            sample["expected_invalid_fixture_status"] = prior
+
+    def analyzer_inventory_for_command(self, argv: list[str]) -> dict[str, Any] | None:
+        """Select member analyzer evidence for its full-index command.
+
+        Parameters
+        ----------
+        argv : list of str
+            Exact command arguments.
+
+        Returns
+        -------
+        dict or None
+            The active inventory for that workspace, if this is its full index.
+        """
+        if argv[1:2] != ["index"] or "--full" not in argv or "--workspace" not in argv:
+            return None
+        workspace = argv[argv.index("--workspace") + 1]
+        return self.member_analyzer_inventory.get(workspace)
+
+    def remember_expected_fixture_status(
+        self, argv: list[str], result: dict[str, Any]
+    ) -> None:
+        """Restore eligible fixture evidence for the command's workspace.
+
+        Parameters
+        ----------
+        argv : list of str
+            Command arguments identifying the workspace.
+        result : dict
+            Persisted or newly measured stage result.
+
+        Returns
+        -------
+        None
+            Only explicitly eligible evidence is retained.
+        """
+        if "--workspace" not in argv:
+            return
+        position = argv.index("--workspace") + 1
+        fixture_status = result.get("expected_invalid_fixture_status")
+        if (
+            position < len(argv)
+            and isinstance(fixture_status, dict)
+            and fixture_status.get("eligibility") == "eligible"
+        ):
+            self.member_expected_invalid_fixture_status[argv[position]] = fixture_status
+
     def command(self, key: str, argv: list[str], *, repeats: int = 1) -> dict[str, Any]:
         """Run a stage, preserving failures, timings and output per attempt.
 
@@ -1808,6 +2944,8 @@ class Campaign:
         if record.exists():
             old: dict[str, Any] = json.loads(record.read_text())
             if retains_checkpoint(old["status"], self.retry_failed):
+                if argv[1:2] == ["index"] and "--full" in argv:
+                    self.remember_expected_fixture_status(argv, old)
                 self.results.append(old)
                 return old
         attempts = (
@@ -1889,6 +3027,14 @@ class Campaign:
                     ),
                 }
             )
+            annotate_expected_fixture_sample(
+                samples[-1],
+                self.spec,
+                key,
+                argv,
+                self.analyzer_inventory_for_command(argv),
+            )
+            self.inherit_expected_fixture_status(samples[-1], argv)
             record_cgroup_oom_evidence(
                 samples[-1], oom_before, cgroup_oom_kills(), process.returncode
             )
@@ -1942,17 +3088,23 @@ class Campaign:
                         "optional_artifacts",
                         "architecture_artifacts",
                         "embedding_profile_journals",
+                        "expected_invalid_failures",
+                        "expected_invalid_diagnostics",
+                        "expected_invalid_fixture_status",
                     )
                     if key in samples[-1]
                 }
             )
             write(attempts / "result.json", result)
         write(record, result)
+        self.remember_expected_fixture_status(argv, result)
         if len(argv) > 1 and argv[1] != "index" and "--workspace" in argv:
             position = argv.index("--workspace") + 1
             if position < len(argv):
                 self.apply_coverage(
-                    result, self.member_coverage.get(argv[position], {})
+                    result,
+                    self.member_coverage.get(argv[position], {}),
+                    self.member_expected_invalid_fixture_status.get(argv[position]),
                 )
         self.results.append(result)
         self.progress.report(key, result["status"], result=result)
@@ -2029,11 +3181,18 @@ class Campaign:
         return (
             result
             if argv[0] == "index"
-            else self.apply_coverage(result, self.member_coverage.get(workspace, {}))
+            else self.apply_coverage(
+                result,
+                self.member_coverage.get(workspace, {}),
+                self.member_expected_invalid_fixture_status.get(workspace),
+            )
         )
 
     def apply_coverage(
-        self, result: dict[str, Any], coverage: dict[str, Any]
+        self,
+        result: dict[str, Any],
+        coverage: dict[str, Any],
+        expected_invalid_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Annotate structural and warm measurements with their actual coverage.
 
@@ -2043,14 +3202,45 @@ class Campaign:
             Persisted measured stage.
         coverage : dict
             Structural generation metadata.
+        expected_invalid_status : dict or None, optional
+            Fully matched expected-invalid fixture evidence for this member.
 
         Returns
         -------
         dict
             Same operational outcome with explicit measurement cohort.
         """
-        partial = coverage_is_partial(coverage)
+        expected_invalid_eligible = (
+            isinstance(expected_invalid_status, dict)
+            and expected_invalid_status.get("eligibility") == "eligible"
+        )
+        partial = coverage_is_partial(coverage) and not expected_invalid_eligible
         unusable = coverage.get("usable") is False or result.get("usable") is False
+        if expected_invalid_eligible and not unusable:
+            result["index_coverage"] = coverage
+            result["expected_invalid_fixture_status"] = expected_invalid_status
+            result["comparison_group"] = "expected_invalid_fixture_policy"
+            result["timing_valid"] = result["status"] in QUERYABLE_STATUSES
+            result["partial_timing_valid"] = False
+            if result["status"] in PARTIAL_STATUSES:
+                result["status"] = (
+                    "empty" if result["status"] == "partial_empty" else "passed"
+                )
+            for sample in result.get("samples", []):
+                sample["index_coverage"] = coverage
+                sample["expected_invalid_fixture_status"] = expected_invalid_status
+                sample["comparison_group"] = "expected_invalid_fixture_policy"
+                sample["partial_timing_valid"] = False
+                if sample["status"] in PARTIAL_STATUSES:
+                    sample["status"] = (
+                        "empty" if sample["status"] == "partial_empty" else "passed"
+                    )
+                sample["timing_valid"] = sample["status"] in QUERYABLE_STATUSES
+            write(self.root / "stages" / result["key"] / "result.json", result)
+            history = result.get("attempt_history", [])
+            if history:
+                write(Path(history[-1]), result)
+            return result
         if partial or unusable:
             group = "unusable_index" if unusable else "partial_coverage"
             result["index_coverage"] = coverage
@@ -2134,6 +3324,70 @@ class Campaign:
             return False
         return True
 
+    def collect_member_analyzer_inventory(
+        self,
+        name: str,
+        prefix: str,
+        repo: dict[str, Any],
+        config: Path,
+    ) -> None:
+        """Retain capabilities used to classify this member's index issues.
+
+        Parameters
+        ----------
+        name, prefix : str
+            Workspace and profile stage identities.
+        repo : dict
+            Pinned corpus member declaration.
+        config : pathlib.Path
+            Generated config passed to the workspace.
+
+        Returns
+        -------
+        None
+            The receipt is written under the run root and available to indexing.
+        """
+        inventory = collect_active_analyzer_inventory(
+            Path(repo["path"]),
+            config,
+            self.environment_for_stage(prefix),
+            repo["revision"],
+            prefix.split("/", 1)[0],
+        )
+        inventory_path = self.root / "analyzer-inventory" / f"{name}.json"
+        write(inventory_path, inventory)
+        self.member_analyzer_inventory[name] = inventory
+
+    def prepare_repository_index_context(
+        self,
+        name: str,
+        prefix: str,
+        repo: dict[str, Any],
+        state: Path,
+        config: Path,
+    ) -> bool:
+        """Prepare the workspace and its fixture-classification evidence.
+
+        Parameters
+        ----------
+        name, prefix : str
+            Workspace and profile stage identities.
+        repo : dict
+            Pinned corpus member declaration.
+        state, config : pathlib.Path
+            Isolated index state and generated config.
+
+        Returns
+        -------
+        bool
+            Whether workspace setup passed.
+        """
+        if not self.prepare_workspace(prefix, name, repo["path"], state, config):
+            return False
+        if repo.get("expected_invalid_files"):
+            self.collect_member_analyzer_inventory(name, prefix, repo, config)
+        return True
+
     def repository(
         self, repo: dict[str, Any], profile: dict[str, Any]
     ) -> dict[str, Any] | None:
@@ -2155,7 +3409,7 @@ class Campaign:
         prefix = f"{profile['id']}/{repo['label']}"
         config = self.manifest.parent / repo["configs"][profile["id"]]
         state = self.root / "indexes" / name
-        if not self.prepare_workspace(prefix, name, repo["path"], state, config):
+        if not self.prepare_repository_index_context(name, prefix, repo, state, config):
             return None
         if self.spec["extended"]:
             self.cli(prefix + "/config-dump", name, ["config", "dump", "--json"])
@@ -3225,9 +4479,12 @@ def validate_plan(manifest: Path, spec: dict[str, Any]) -> None:
     """
     if spec["schema_version"] != 1:
         reject("unsupported local suite schema")
+    validate_tracked_source_scope(manifest, spec)
     for repo in spec["repositories"]:
         if not Path(repo["path"]).is_dir():
             reject("missing repository: " + repo["path"])
+        expected_invalid_fixtures(repo)
+        validate_expected_invalid_fixture_context(manifest, spec, repo)
         for config in repo["configs"].values():
             tomllib.loads((manifest.parent / config).read_text())
 
@@ -3570,10 +4827,16 @@ def prepare_recovery(
         "failure_evidence": [],
     }
     destination.mkdir(parents=True)
+    prepare_tracked_source_scope(spec, destination, documents)
     for relative, content in documents.items():
         path = destination / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
+    if all(
+        isinstance(repo.get("path"), str) and isinstance(repo.get("revision"), str)
+        for repo in spec["repositories"]
+    ):
+        prepare_expected_invalid_fixture_declarations(spec, destination)
     provenance["failure_evidence"] = (
         []
         if original_run is None
@@ -3638,7 +4901,19 @@ def campaign_exit_status(results: list[dict[str, Any]]) -> int:
         for r in results
     ):
         return 1
-    return 2 if any(r["status"] in PARTIAL_STATUSES for r in results) else 0
+    return (
+        2
+        if any(
+            r["status"] in PARTIAL_STATUSES
+            and not (
+                isinstance(r.get("expected_invalid_fixture_status"), dict)
+                and r["expected_invalid_fixture_status"].get("eligibility")
+                == "eligible"
+            )
+            for r in results
+        )
+        else 0
+    )
 
 
 def resolve_run_root(spec: dict[str, Any], run_id: str | None, resume: bool) -> Path:
@@ -4120,13 +5395,24 @@ def main() -> int:
             "partial_stages": [
                 r["key"] for r in campaign.results if r["status"] in PARTIAL_STATUSES
             ],
+            "expected_invalid_fixture_stages": [
+                r["key"]
+                for r in campaign.results
+                if isinstance(r.get("expected_invalid_fixture_status"), dict)
+                and r["expected_invalid_fixture_status"].get("eligibility")
+                == "eligible"
+            ],
             "comparison_groups": {
                 group: [
                     r["key"]
                     for r in campaign.results
                     if r.get("comparison_group") == group
                 ]
-                for group in ("complete_index", "partial_coverage")
+                for group in (
+                    "complete_index",
+                    "partial_coverage",
+                    "expected_invalid_fixture_policy",
+                )
             },
             "failed_stages": failures,
             "empty_stages": [
@@ -4138,6 +5424,17 @@ def main() -> int:
             "coverage_complete": not failures
             and not any(
                 r["status"] in PARTIAL_STATUSES or r["status"] == "excluded"
+                for r in campaign.results
+            ),
+            "valid_supported_source_coverage_complete": not failures
+            and not any(
+                r["status"] == "excluded"
+                or r["status"] in PARTIAL_STATUSES
+                and not (
+                    isinstance(r.get("expected_invalid_fixture_status"), dict)
+                    and r["expected_invalid_fixture_status"].get("eligibility")
+                    == "eligible"
+                )
                 for r in campaign.results
             ),
             "memory_measurement": memory_summary(campaign.results),

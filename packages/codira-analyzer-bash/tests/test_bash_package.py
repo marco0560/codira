@@ -79,3 +79,34 @@ def test_bash_analyzer_applies_configuration_options(tmp_path: Path) -> None:
     assert "emit_functions" in properties
     assert analyzer.allows_path(source, tmp_path) is True
     assert result.functions == ()
+
+
+def test_bash_supports_extensionless_shell_shebangs_and_rejects_malformed(
+    tmp_path: Path,
+) -> None:
+    """Recognize extensionless Bash/sh scripts by a valid first-line shebang.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary directory for extensionless candidates.
+
+    Returns
+    -------
+    None
+        Only recognized shell interpreters are accepted.
+    """
+    bash_file = tmp_path / "bash-script"
+    shell_file = tmp_path / "shell-script"
+    malformed = tmp_path / "malformed-script"
+    other = tmp_path / "other-script"
+    bash_file.write_text("#!/usr/bin/env -S bash -e\necho ok\n", encoding="utf-8")
+    shell_file.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    malformed.write_text('#!/usr/bin/env -S "bash\necho nope\n', encoding="utf-8")
+    other.write_text("#!/usr/bin/env python3\nprint('not shell')\n", encoding="utf-8")
+
+    analyzer = BashAnalyzer()
+    assert analyzer.supports_path(bash_file)
+    assert analyzer.supports_path(shell_file)
+    assert not analyzer.supports_path(malformed)
+    assert not analyzer.supports_path(other)

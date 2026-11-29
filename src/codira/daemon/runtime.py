@@ -28,6 +28,7 @@ None
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from itertools import chain
@@ -36,10 +37,11 @@ from typing import TYPE_CHECKING
 
 from watchfiles import Change, watch
 
+from codira.config import load_effective_config
 from codira.daemon.scheduler import DaemonScheduler
 from codira.daemon.status_store import DaemonStatusStore
 from codira.git import is_git_ignored
-from codira.repository_scope import is_repository_scope_excluded
+from codira.repository_scope import GIT_EXE, is_scoped_source_excluded
 
 if TYPE_CHECKING:
     from threading import Event
@@ -88,6 +90,12 @@ def build_watch_filter(root: Path, config: DaemonConfig) -> WatchFilter:
     collections.abc.Callable[[watchfiles.Change, str], bool]
         Predicate accepting source changes inside the configured scope.
 
+    Raises
+    ------
+    RuntimeError
+        If tracked-path source-scope opt-ins are configured but Git cannot
+        provide the tracked-path inventory required to enforce them.
+
     Notes
     -----
     Codira's own state and Git metadata are always excluded. Git-ignore rules
@@ -96,6 +104,31 @@ def build_watch_filter(root: Path, config: DaemonConfig) -> WatchFilter:
     reconciles even when the filesystem watcher emits no usable source event.
     """
     resolved_root = root.resolve()
+    source_scope = load_effective_config(root=resolved_root).repository_scope
+    scoped_opt_in = bool(
+        source_scope.include_tracked_paths
+        or source_scope.include_tracked_file_symlinks
+        or source_scope.include_all_tracked_analyzer_paths
+    )
+    try:
+        tracked_paths = {
+            item.decode("utf-8", errors="surrogateescape")
+            for item in subprocess.run(
+                [GIT_EXE, "ls-files", "--cached", "-z"],
+                cwd=resolved_root,
+                capture_output=True,
+                check=True,
+            ).stdout.split(b"\0")
+            if item
+        }
+    except (OSError, subprocess.CalledProcessError) as exc:
+        if scoped_opt_in:
+            message = (
+                "Configured repository source scope requires Git tracked paths; "
+                "daemon watch filtering cannot safely apply it."
+            )
+            raise RuntimeError(message) from exc
+        tracked_paths = set()
 
     def accept_change(change: Change, path: str) -> bool:
         """Accept one watchfiles event when it belongs to daemon scope.
@@ -113,12 +146,26 @@ def build_watch_filter(root: Path, config: DaemonConfig) -> WatchFilter:
             ``True`` when the scheduler should reconcile the repository.
         """
         del change
-        candidate = Path(path).resolve()
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = resolved_root / candidate
         try:
             relative_path = candidate.relative_to(resolved_root)
         except ValueError:
             return False
-        if is_repository_scope_excluded(candidate, resolved_root):
+        relative_text = relative_path.as_posix()
+        if (
+            any(part in {"fixtures", "build", "dist"} for part in relative_path.parts)
+            and relative_text not in tracked_paths
+        ):
+            return False
+        if is_scoped_source_excluded(
+            candidate,
+            resolved_root,
+            include_tracked_paths=source_scope.include_tracked_paths,
+            include_tracked_file_symlinks=(source_scope.include_tracked_file_symlinks),
+            tracked_paths=tracked_paths,
+        ):
             return False
         if config.include_paths and not _matches_path_prefix(
             relative_path,

@@ -537,6 +537,61 @@ def _validate_index_coverage_semantics(coverage: Mapping[str, object]) -> None:
         raise ConfigError(msg)
 
 
+def _validate_repository_scope_semantics(scope: Mapping[str, object]) -> None:
+    """Validate explicit tracked-source path opt-ins.
+
+    Parameters
+    ----------
+    scope : collections.abc.Mapping[str, object]
+        Repository-scope configuration table.
+
+    Returns
+    -------
+    None
+        The table is accepted when each path is a safe, restricted prefix.
+
+    Raises
+    ------
+    ConfigError
+        If any include path can reach a hard-excluded tree or is not rooted
+        under ``fixtures``, ``build``, or ``dist``.
+    """
+    paths = scope.get("include_tracked_paths")
+    _validate_string_list(
+        paths,
+        key="repository_scope.include_tracked_paths",
+        allow_empty_items=False,
+    )
+    if not isinstance(paths, list):
+        return
+    allowed = {"fixtures", "build", "dist"}
+    hard_excluded = {
+        ".codira",
+        ".git",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".venv",
+        "__pycache__",
+    }
+    for raw_path in paths:
+        path = str(raw_path).strip()
+        parts = path.split("/")
+        if (
+            path.startswith("/")
+            or "\\" in path
+            or any(part in {"", ".", ".."} for part in parts)
+            or any(char in path for char in "*?[]")
+            or not allowed.intersection(parts)
+            or hard_excluded.intersection(parts)
+        ):
+            message = (
+                "Configuration key repository_scope.include_tracked_paths must "
+                "contain literal repo-relative prefixes under fixtures, build, "
+                "or dist, and may not include hard-excluded trees."
+            )
+            raise ConfigError(message)
+
+
 def _validate_daemon_semantics(daemon: Mapping[str, object]) -> None:
     """Validate automatic-indexing daemon controls.
 
@@ -689,6 +744,10 @@ def _validate_semantics(value: Mapping[str, object]) -> None:  # noqa: C901
         coverage = index.get("coverage")
         if isinstance(coverage, Mapping):
             _validate_index_coverage_semantics(coverage)
+
+    repository_scope = value.get("repository_scope")
+    if isinstance(repository_scope, Mapping):
+        _validate_repository_scope_semantics(repository_scope)
 
     daemon = value.get("daemon")
     if isinstance(daemon, Mapping):

@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import asdict
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -31,6 +32,7 @@ from codira import (
     config_models,
     config_toml,
     config_validation,
+    index_coverage as index_coverage_module,
 )
 from codira.cli import main
 from codira.config import (
@@ -762,6 +764,7 @@ def test_full_profile_rendering_includes_first_party_plugin_defaults() -> None:
         "[embeddings.indexing]",
         "[index.concurrency]",
         "[index.coverage]",
+        "[repository_scope]",
         "[daemon]",
         "[query_daemon]",
         "[plugins.backend-sqlite]",
@@ -1568,6 +1571,101 @@ def test_config_validation_handles_coverage_roots(
             validate_config_mapping(payload)
 
 
+def test_repository_scope_config_limits_tracked_path_opt_ins(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Load safe source-scope prefixes and reject hard-excluded paths.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Isolates system and user configuration paths.
+    tmp_path : pathlib.Path
+        Temporary repository root for the explicit config.
+
+    Returns
+    -------
+    None
+        The test verifies effective values and scope validation rules.
+    """
+    _isolate_config_paths(monkeypatch, tmp_path)
+    config_path = tmp_path / ".codira" / "config.toml"
+    config_path.parent.mkdir()
+    config_path.write_text(
+        "[repository_scope]\n"
+        'include_tracked_paths = ["tests/fixtures", "dist/generated"]\n'
+        "include_tracked_file_symlinks = true\n"
+        "include_all_tracked_analyzer_paths = true\n",
+        encoding="utf-8",
+    )
+
+    config = load_effective_config(root=tmp_path)
+
+    assert config.repository_scope.include_tracked_paths == (
+        "tests/fixtures",
+        "dist/generated",
+    )
+    assert config.repository_scope.include_tracked_file_symlinks is True
+    assert config.repository_scope.include_all_tracked_analyzer_paths is True
+
+    for path in (
+        "../fixtures",
+        "/outside/fixtures",
+        "tests/.venv/fixtures",
+        "tests/fixtures/*.py",
+        "tests/source",
+    ):
+        with pytest.raises(ConfigError, match="repository_scope.include_tracked_paths"):
+            validate_config_mapping(
+                {"repository_scope": {"include_tracked_paths": [path]}}
+            )
+
+
+def test_repository_scope_changes_analysis_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bind source-scope settings to the persisted analysis identity.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Supplies deterministic analyzer, backend, and runtime identities.
+    tmp_path : pathlib.Path
+        Temporary repository root for the scope configuration.
+
+    Returns
+    -------
+    None
+        The test asserts that changing tracked source scope changes its hash.
+    """
+    _isolate_config_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        index_coverage_module, "active_language_analyzers", lambda *, root: []
+    )
+    monkeypatch.setattr(
+        index_coverage_module,
+        "active_index_backend",
+        lambda *, root: SimpleNamespace(name="sqlite", version="1"),
+    )
+    monkeypatch.setattr(
+        index_coverage_module, "runtime_identity", lambda: {"test": True}
+    )
+
+    default_fingerprint = index_coverage_module.analysis_fingerprint(tmp_path)
+    config_path = tmp_path / ".codira" / "config.toml"
+    config_path.parent.mkdir()
+    config_path.write_text(
+        '[repository_scope]\ninclude_tracked_paths = ["tests/fixtures"]\n',
+        encoding="utf-8",
+    )
+
+    scoped_fingerprint = index_coverage_module.analysis_fingerprint(tmp_path)
+
+    assert scoped_fingerprint != default_fingerprint
+
+
 def test_runtime_config_reads_nested_query_arrays_without_formatting_trees(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1603,6 +1701,11 @@ def test_runtime_config_reads_nested_query_arrays_without_formatting_trees(
                 }
             }
         }
+    }
+    payload["repository_scope"] = {
+        "include_tracked_paths": ["tests/fixtures"],
+        "include_tracked_file_symlinks": True,
+        "include_all_tracked_analyzer_paths": True,
     }
     path = tmp_path / "observations.toml"
     path.write_text(render_config_toml(payload), encoding="utf-8")

@@ -43,8 +43,7 @@ from codira.registry import (
     active_index_backend,
     active_language_analyzers,
 )
-from codira.repository_scope import is_repository_scope_excluded
-from codira.scanner import analyzer_accepts_path, file_metadata, iter_project_files
+from codira.scanner import file_metadata, iter_project_files
 from codira.semantic.embeddings import (
     get_embedding_backend,
 )
@@ -895,15 +894,16 @@ def _git_dirty_indexable_paths(root: Path) -> tuple[str, ...]:
         return ()
 
     analyzers = active_language_analyzers(root=root)
+    selected_paths = {
+        path.relative_to(root).as_posix()
+        for path in iter_project_files(root, analyzers=analyzers)
+    }
     dirty_paths: list[str] = []
     for raw_path in result.stdout.split(b"\0"):
         if not raw_path:
             continue
         relative = raw_path.decode("utf-8", errors="surrogateescape")
-        path = root / relative
-        if is_repository_scope_excluded(path, root):
-            continue
-        if any(analyzer_accepts_path(analyzer, path, root) for analyzer in analyzers):
+        if relative in selected_paths:
             dirty_paths.append(relative)
     return tuple(dict.fromkeys(dirty_paths))
 

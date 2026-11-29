@@ -6,6 +6,8 @@ import json
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from codira_analyzer_json import (
     JsonAnalyzer,
     _classify_json_document_with_facets,
@@ -205,19 +207,466 @@ def test_json_analyzer_rejects_filename_only_generic_manifest(tmp_path: Path) ->
     Returns
     -------
     None
-        The test asserts filename evidence never claims an arbitrary JSON blob.
+    The test asserts ordinary valid JSON is covered without inventing manifest
+    semantics.
     """
     source = tmp_path / "manifest.json"
     source.write_text('{"task":"build"}', encoding="utf-8")
 
-    assert (
-        _classify_json_document_with_facets(
-            source,
-            _load_json_mapping(source),
-        )
-        is None
+    classification = _classify_json_document_with_facets(
+        source,
+        _load_json_mapping(source),
     )
-    assert JsonAnalyzer().supports_path(source) is False
+
+    assert classification is not None
+    assert classification.primary_family == "generic_json"
+    assert classification.facets == ("json",)
+    assert classification.known_ecosystem is None
+    assert JsonAnalyzer().supports_path(source) is True
+
+
+@pytest.mark.parametrize(
+    "document", ['{"value":1}', '[1, "two", null]', '"text"', "42", "true", "null"]
+)
+def test_json_analyzer_accepts_any_valid_json_root(
+    tmp_path: Path,
+    document: str,
+) -> None:
+    """Index strict JSON documents with object, array, and scalar roots.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+    document : str
+        Strict JSON document text.
+
+    Returns
+    -------
+    None
+        The test asserts generic documents become modules with only a JSON facet.
+    """
+    source = tmp_path / "data.json"
+    source.write_text(document, encoding="utf-8")
+    analyzer = JsonAnalyzer()
+
+    assert analyzer.supports_path(source) is True
+    result = analyzer.analyze_file(source, tmp_path)
+
+    assert result.module.name == "data"
+    assert [(item.kind, item.name) for item in result.declarations] == [
+        ("json_manifest_facet", "json")
+    ]
+
+
+def test_json_analyzer_accepts_strict_json_under_vscode_path(tmp_path: Path) -> None:
+    """Accept strict JSON by syntax even under a conventional JSONC directory.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts a path does not exclude otherwise valid JSON.
+    """
+    source = tmp_path / ".vscode" / "settings.json"
+    source.parent.mkdir()
+    source.write_text('{"editor.fontSize": 12}', encoding="utf-8")
+    analyzer = JsonAnalyzer()
+
+    assert analyzer.supports_path(source) is True
+    assert analyzer.analyze_file(source, tmp_path).module.name == "vscode.settings"
+
+
+def test_jsonc_suffix_receives_jsonc_facet_without_comments(tmp_path: Path) -> None:
+    """Treat strict JSON text with a JSONC suffix as a JSONC source.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts JSONC extension metadata is independent of whether
+        the document uses optional JSONC syntax.
+    """
+    source = tmp_path / "settings.jsonc"
+    source.write_text('{"editor.fontSize": 12}', encoding="utf-8")
+
+    result = JsonAnalyzer().analyze_file(source, tmp_path)
+
+    assert [item.name for item in result.declarations] == ["json", "jsonc"]
+
+
+def test_jsonl_suffix_discovers_a_single_strict_record(tmp_path: Path) -> None:
+    """Discover explicit JSON Lines files, including a single record.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts suffix-based JSON Lines recognition and facets.
+    """
+    source = tmp_path / "events.jsonl"
+    source.write_text('{"message":"line\\nbreak"}\n', encoding="utf-8")
+    analyzer = JsonAnalyzer()
+
+    assert "*.jsonl" in analyzer.discovery_globs
+    assert analyzer.supports_path(source)
+    result = analyzer.analyze_file(source, tmp_path)
+    assert [item.name for item in result.declarations] == ["json", "jsonl"]
+
+
+def test_jsonl_path_scope_accepts_records_in_a_json_file(tmp_path: Path) -> None:
+    """Recognize JSONL content under an explicitly configured path scope.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts explicit path configuration enables JSONL fallback.
+    """
+    source = tmp_path / "crates" / "vim" / "test_data" / "test_a.json"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"Put":{"state":"line\\n1"}}\n{"Key":"a"}\n', encoding="utf-8")
+    analyzer = JsonAnalyzer()
+    analyzer.configure({"jsonl_paths": ["**/crates/vim/test_data/*.json"]})
+
+    result = analyzer.analyze_file(source, tmp_path)
+
+    assert analyzer.supports_path(source)
+    assert [item.name for item in result.declarations] == ["json", "jsonl"]
+
+
+def test_jsonl_fallback_rejects_pretty_printed_json(tmp_path: Path) -> None:
+    """Do not treat a multiline JSON object as line-delimited records.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts each physical line must independently be JSON.
+    """
+    source = tmp_path / "test_data" / "pretty.json"
+    source.parent.mkdir()
+    source.write_text('{\n  "value": 1\n}\n', encoding="utf-8")
+    analyzer = JsonAnalyzer()
+    analyzer.configure({"jsonl_paths": ["**/test_data/*.json"]})
+
+    result = analyzer.analyze_file(source, tmp_path)
+
+    assert [item.name for item in result.declarations] == ["json"]
+
+
+def test_jsonl_fallback_rejects_any_invalid_record(tmp_path: Path) -> None:
+    """Reject JSON Lines candidates when any record is malformed.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts JSONL fallback never accepts a valid prefix only.
+    """
+    source = tmp_path / "test_data" / "broken.json"
+    source.parent.mkdir()
+    source.write_text('{"valid":1}\n{"invalid":}\n', encoding="utf-8")
+    analyzer = JsonAnalyzer()
+    analyzer.configure({"jsonl_paths": ["**/test_data/*.json"]})
+
+    with pytest.raises(ValueError, match="Unsupported JSON"):
+        analyzer.analyze_file(source, tmp_path)
+
+
+def test_unscoped_concatenated_json_remains_malformed(tmp_path: Path) -> None:
+    """Keep concatenated JSON documents invalid without an explicit scope.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts JSONL-like contents are not globally reinterpreted.
+    """
+    source = tmp_path / "concatenated.json"
+    source.write_text('{"one":1}\n{"two":2}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Unsupported JSON document"):
+        JsonAnalyzer().analyze_file(source, tmp_path)
+
+
+def test_jsonl_validation_handles_many_records_without_emitting_them(
+    tmp_path: Path,
+) -> None:
+    """Validate a long record stream with output bounded to the generic module.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts records are not expanded into analyzer declarations.
+    """
+    source = tmp_path / "events.jsonl"
+    source.write_text(
+        "".join(f'{{"sequence":{number}}}\n' for number in range(5000)),
+        encoding="utf-8",
+    )
+
+    result = JsonAnalyzer().analyze_file(source, tmp_path)
+
+    assert [item.name for item in result.declarations] == ["json", "jsonl"]
+
+
+@pytest.mark.parametrize("filename", ["settings.json", "settings.jsonc"])
+def test_json_analyzer_accepts_jsonc_without_rewriting_string_contents(
+    tmp_path: Path,
+    filename: str,
+) -> None:
+    """Recognize JSONC comments while shielding strings and escapes.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+    filename : str
+        Supported JSON or JSONC source filename.
+
+    Returns
+    -------
+    None
+        The test asserts JSONC comments and trailing commas are accepted while
+        comment-looking string values remain ordinary JSON strings.
+    """
+    source = tmp_path / ".vscode" / filename
+    source.parent.mkdir()
+    source.write_text(
+        r"""{
+            // A line comment.
+            "url": "https://example.invalid/a//b",
+            "text": "/* not a comment */ and a quote: \"",
+            "nested": [1, 2,], /* a block comment */
+        }""",
+        encoding="utf-8",
+    )
+    analyzer = JsonAnalyzer()
+    assert analyzer.supports_path(source)
+    assert "*.jsonc" in analyzer.discovery_globs
+
+    result = analyzer.analyze_file(source, tmp_path)
+
+    assert [declaration.name for declaration in result.declarations] == [
+        "json",
+        "jsonc",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "contents", "expected_family"),
+    [
+        (
+            "package.jsonc",
+            '{"name":"demo", "version":"1.0.0", "scripts":{"test":"x"},}',
+            "npm_package_manifest",
+        ),
+        (
+            ".releaserc.jsonc",
+            '{"plugins": [], "branches": ["main"],}',
+            "semantic_release_config",
+        ),
+        (
+            "schema/example.jsonc",
+            '{"$schema":"https://json-schema.org/draft/2020-12/schema",'
+            '"definitions":{"Thing":{"type":"object"}},}',
+            "json_schema",
+        ),
+    ],
+)
+def test_json_analyzer_preserves_known_families_for_jsonc_paths(
+    tmp_path: Path,
+    relative_path: str,
+    contents: str,
+    expected_family: str,
+) -> None:
+    """Keep specialized extraction when a known document uses a JSONC suffix.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+    relative_path : str
+        JSONC filename and optional directory.
+    contents : str
+        Valid JSONC document text.
+    expected_family : str
+        Specialized family expected from the recognizer.
+
+    Returns
+    -------
+    None
+        The test asserts JSONC suffix support does not discard known semantics.
+    """
+    source = tmp_path / relative_path
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(contents, encoding="utf-8")
+    analyzer = JsonAnalyzer()
+
+    result = analyzer.analyze_file(source, tmp_path)
+
+    assert analyzer.supports_path(source)
+    assert any(item.name == "jsonc" for item in result.declarations)
+    assert any(item.name == "json" for item in result.declarations)
+    if expected_family == "npm_package_manifest":
+        assert any(item.kind == "json_manifest_script" for item in result.declarations)
+    elif expected_family == "semantic_release_config":
+        assert result.module.docstring is not None
+        assert result.module.docstring.startswith("semantic-release config with")
+    else:
+        assert any(
+            item.kind == "json_schema_definition" for item in result.declarations
+        )
+
+
+@pytest.mark.parametrize(
+    "contents", ['{"value": 1, // missing closing object\n', "[,]", "{,}"]
+)
+def test_json_analyzer_keeps_malformed_jsonc_visible(
+    tmp_path: Path, contents: str
+) -> None:
+    """Reject JSONC whose normalized text still fails strict JSON parsing.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+    contents : str
+        Malformed JSON or JSONC candidate.
+
+    Returns
+    -------
+    None
+        The test asserts malformed JSONC is not silently accepted as a valid
+        document.
+    """
+    source = tmp_path / ".vscode" / "settings.json"
+    source.parent.mkdir()
+    source.write_text(contents, encoding="utf-8")
+
+    assert JsonAnalyzer().supports_path(source) is True
+    with pytest.raises(ValueError, match="Unsupported JSON"):
+        JsonAnalyzer().analyze_file(source, tmp_path)
+
+
+def test_json_analyzer_rejects_unterminated_jsonc_comment(tmp_path: Path) -> None:
+    """Reject an unterminated block comment instead of truncating input.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts the lexical JSONC state machine reports the error.
+    """
+    source = tmp_path / "settings.json"
+    source.write_text('{"value": 1 /* unterminated', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unterminated JSONC block comment"):
+        JsonAnalyzer().analyze_file(source, tmp_path)
+
+
+def test_json_analyzer_reports_malformed_json_in_analysis(tmp_path: Path) -> None:
+    """Route malformed JSON to analysis so coverage records its failure.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts malformed data is reported instead of dropped.
+    """
+    source = tmp_path / "broken.json"
+    source.write_text('{"value":', encoding="utf-8")
+    analyzer = JsonAnalyzer()
+
+    assert analyzer.supports_path(source) is True
+    with pytest.raises(ValueError, match="Unsupported JSON document"):
+        analyzer.analyze_file(source, tmp_path)
+
+
+def test_json_analyzer_reports_malformed_json_when_document_family_is_disabled(
+    tmp_path: Path,
+) -> None:
+    """Keep malformed JSON visible when generic document parsing is disabled.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts a malformed JSON path does not disappear from coverage.
+    """
+    source = tmp_path / "broken.json"
+    source.write_text('{"value":', encoding="utf-8")
+    analyzer = JsonAnalyzer()
+    analyzer.configure({"enabled_families": ["schema"]})
+
+    assert analyzer.supports_path(source) is True
+    with pytest.raises(ValueError, match="Unsupported JSON document"):
+        analyzer.analyze_file(source, tmp_path)
+
+
+def test_json_analyzer_accepts_large_valid_document(tmp_path: Path) -> None:
+    """Do not reject valid documents at an arbitrary size threshold.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+    Returns
+    -------
+    None
+        A valid document larger than 32 MiB is analyzed successfully.
+    """
+    source = tmp_path / "large.json"
+    source.write_text('"' + "x" * (33 * 1024 * 1024) + '"', encoding="utf-8")
+
+    assert JsonAnalyzer().supports_path(source) is True
+    assert JsonAnalyzer().analyze_file(source, tmp_path).module is not None
 
 
 def test_json_analyzer_extracts_bounded_generic_manifest_facts(tmp_path: Path) -> None:

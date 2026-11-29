@@ -12,6 +12,35 @@ The first-party defaults cover Python (`src`, `tests`, `scripts`), Bash
 (`scripts`), C/C++ (`src`, `include`, `tests`), JSON (`config`, `.github`,
 `scripts`), and Markdown/text (`docs`, `examples`).
 
+## Tracked source scope
+
+Normal source discovery excludes `fixtures`, `build`, and `dist` trees. For a
+controlled benchmark checkout, `[repository_scope].include_tracked_paths` can
+name literal repository-relative directory prefixes under those trees. Codira
+then considers all Git-tracked paths beneath those prefixes and lets the active
+analyzer's `supports_path` and path-specific `allows_path` policy decide which
+files it accepts. The option does not
+override exclusions for `.git`, `.codira`, virtual environments, caches, or
+paths outside the repository.
+
+For source audits that must discover files without analyzer filename globs,
+`[repository_scope].include_all_tracked_analyzer_paths = true` makes every
+tracked path a candidate. Active analyzer `supports_path` and `allows_path`
+checks still decide whether Codira processes it. This can cost more than
+suffix-based discovery, so leave it disabled for normal indexing.
+
+`include_tracked_file_symlinks = true` opts in tracked file symlinks and
+in-root chains of tracked file symlinks. Every alias in the chain and the final
+regular file target must be tracked. External targets, broken links, loops,
+directory symlinks, hard-excluded trees, and unlisted `fixtures`/`build`/`dist`
+paths remain excluded. Codira indexes an accepted alias using its alias path,
+so aliases and targets retain separate file identities. These settings apply
+to Git-backed indexing, canonical traversal, coverage enumeration, and daemon
+watch filtering. If Git is unavailable, a configured tracked-path opt-in fails
+closed with an error; filesystem fallback cannot prove tracked membership.
+These settings are part of the effective analysis fingerprint and changing
+them requires a new index generation.
+
 Codira can run without a config file. Runtime commands can create a default
 user-level config on first use when the platform user config directory is
 writable, and users can create or inspect config files explicitly with:
@@ -104,6 +133,11 @@ min_files = 16
 [index.coverage]
 roots = []
 exclude_suffixes = []
+
+[repository_scope]
+include_tracked_paths = []
+include_tracked_file_symlinks = false
+include_all_tracked_analyzer_paths = false
 
 [daemon]
 enabled = false

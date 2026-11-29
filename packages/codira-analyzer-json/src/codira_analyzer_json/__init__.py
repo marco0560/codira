@@ -2,14 +2,17 @@
 
 Responsibilities
 ----------------
-- Classify supported JSON document families through explicit path and shape rules.
+- Classify recognized JSON document families through explicit path and shape rules.
+- Index otherwise valid JSON documents without inferring domain-specific symbols.
 - Parse claimed JSON files and emit normalized module and declaration artifacts.
-- Reject low-value or ambiguous JSON inputs deterministically without inventing symbols.
+- Reject malformed JSON deterministically without inventing symbols.
 
 Design principles
 -----------------
-The analyzer is family-based rather than generic. It claims only JSON documents
-with a stable symbol model and leaves all other JSON files unsupported.
+Known families retain their specialized symbols. Other JSON documents receive a
+module and JSON facet. JSONC documents are recognized separately after comments
+and trailing commas are removed by a lexical pass and the result is parsed
+strictly.
 
 Architectural role
 ------------------
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from io import StringIO
 from json import JSONDecodeError
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -55,10 +59,15 @@ JsonFamily = Literal[
     "npm_package_manifest",
     "semantic_release_config",
     "generic_manifest",
+    "generic_json",
+    "generic_jsonc",
+    "generic_jsonl",
 ]
 JsonFamilyOrNone = JsonFamily | None
 JsonFacet = Literal[
     "json",
+    "jsonc",
+    "jsonl",
     "schema",
     "manifest",
     "package_metadata",
@@ -71,31 +80,12 @@ _CONFIG_FAMILY_TO_JSON_FAMILY: dict[str, JsonFamily] = {
     "package": "npm_package_manifest",
     "release": "semantic_release_config",
     "manifest": "generic_manifest",
+    "document": "generic_json",
+    "jsonc": "generic_jsonc",
+    "jsonl": "generic_jsonl",
 }
+JsonDocumentFormat = Literal["json", "jsonc", "jsonl"]
 JsonScalar = str | int | float | bool | None
-_JSON_SNIFF_BYTES = 8192
-_JSON_SCHEMA_MARKERS = (
-    '"$schema"',
-    '"properties"',
-    '"$defs"',
-    '"definitions"',
-    '"items"',
-)
-_PACKAGE_MANIFEST_MARKERS = (
-    '"name"',
-    '"version"',
-    '"scripts"',
-    '"dependencies"',
-    '"devDependencies"',
-    '"peerDependencies"',
-    '"optionalDependencies"',
-    '"bin"',
-)
-_SEMANTIC_RELEASE_MARKERS = (
-    '"plugins"',
-    '"branches"',
-    '"tagFormat"',
-)
 _GENERIC_MANIFEST_CONTEXT_DIRECTORIES = frozenset(
     {".github", "config", "deploy", "infra", "manifests", "packages"}
 )
@@ -199,9 +189,307 @@ def _module_stable_id(path: Path, root: Path) -> str:
     return f"json:module:{path.relative_to(root).as_posix()}"
 
 
-def _load_json_mapping(path: Path) -> dict[str, object]:
+def _reject_non_json_constant(token: str) -> object:
+    """Reject Python's non-standard NaN and Infinity JSON extensions.
+
+    Parameters
+    ----------
+    token : str
+        Non-standard numeric token supplied by the standard JSON decoder.
+
+    Returns
+    -------
+    object
+        This function never returns.
+
+    Raises
+    ------
+    ValueError
+        Always, because NaN and Infinity are not valid JSON values.
     """
-    Parse one JSON file and require an object-valued document root.
+    msg = f"non-standard numeric token {token}"
+    raise ValueError(msg)
+
+
+def _parse_json_text(text: str) -> object:
+    """Parse text with strict JSON constants and recursion handling.
+
+    Parameters
+    ----------
+    text : str
+        JSON text to decode.
+
+    Returns
+    -------
+    object
+        Parsed JSON value.
+
+    Raises
+    ------
+    ValueError
+        If the text is not strict JSON.
+    """
+    try:
+        return json.loads(text, parse_constant=_reject_non_json_constant)
+    except JSONDecodeError as exc:
+        msg = f"{exc.msg} at line {exc.lineno} column {exc.colno}"
+        raise ValueError(msg) from exc
+    except RecursionError as exc:
+        raise ValueError("nesting exceeds parser limit") from exc
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _normalize_jsonc(text: str) -> tuple[str, bool]:
+    """Remove JSONC comments and trailing commas with lexical shielding.
+
+    Parameters
+    ----------
+    text : str
+        Candidate JSON or JSONC source text.
+
+    Returns
+    -------
+    tuple[str, bool]
+        Text suitable for strict JSON parsing and whether JSONC syntax was
+        removed.
+
+    Raises
+    ------
+    ValueError
+        If a block comment is unterminated.
+
+    Notes
+    -----
+    Strings and their escape sequences are copied verbatim. Comment markers
+    and commas inside strings therefore cannot alter the normalized document.
+    Non-comment slash characters are also copied and remain subject to the
+    strict JSON parser.
+    """
+    output: list[str] = []
+    state = "normal"
+    changed = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        following = text[index + 1] if index + 1 < len(text) else ""
+        if state == "normal":
+            if char == '"':
+                output.append(char)
+                state = "string"
+                index += 1
+            elif char == "/" and following == "/":
+                output.extend((" ", " "))
+                state = "line_comment"
+                changed = True
+                index += 2
+            elif char == "/" and following == "*":
+                output.extend((" ", " "))
+                state = "block_comment"
+                changed = True
+                index += 2
+            else:
+                output.append(char)
+                index += 1
+        elif state == "string":
+            output.append(char)
+            if char == "\\":
+                state = "escape"
+            elif char == '"':
+                state = "normal"
+            index += 1
+        elif state == "escape":
+            output.append(char)
+            state = "string"
+            index += 1
+        elif state == "line_comment":
+            if char in "\r\n":
+                output.append(char)
+                state = "normal"
+            else:
+                output.append(" ")
+            index += 1
+        else:
+            if char == "*" and following == "/":
+                output.extend((" ", " "))
+                state = "normal"
+                index += 2
+            else:
+                output.append(char if char in "\r\n" else " ")
+                index += 1
+
+    if state == "block_comment":
+        raise ValueError("unterminated JSONC block comment")
+
+    index = 0
+    state = "normal"
+    while index < len(output):
+        char = output[index]
+        if state == "normal":
+            if char == '"':
+                state = "string"
+            elif char == ",":
+                lookahead = index + 1
+                previous = index - 1
+                while previous >= 0 and output[previous].isspace():
+                    previous -= 1
+                while (
+                    index < len(output)
+                    and lookahead < len(output)
+                    and output[lookahead].isspace()
+                ):
+                    lookahead += 1
+                if (
+                    previous >= 0
+                    and output[previous] not in "[{,:"
+                    and lookahead < len(output)
+                    and output[lookahead] in "]}"
+                ):
+                    output[index] = " "
+                    changed = True
+            index += 1
+        elif state == "string":
+            if char == "\\":
+                state = "escape"
+            elif char == '"':
+                state = "normal"
+            index += 1
+        else:
+            state = "string"
+            index += 1
+
+    return "".join(output), changed
+
+
+def _parse_jsonl_text(text: str, *, minimum_records: int) -> list[object]:
+    """Validate JSON Lines records without retaining their decoded values.
+
+    Parameters
+    ----------
+    text : str
+        Candidate JSON Lines source text.
+    minimum_records : int
+        Minimum number of complete records required for recognition.
+
+    Returns
+    -------
+    list[object]
+        Empty list after all records have been validated. JSON Lines receives
+        generic indexing, so record values are intentionally discarded.
+
+    Raises
+    ------
+    ValueError
+        If a record is blank or invalid, or there are too few records.
+    """
+    record_count = 0
+    for line_number, line in enumerate(StringIO(text), start=1):
+        if not line.strip():
+            raise ValueError(f"blank JSON Lines record at line {line_number}")
+        try:
+            _parse_json_text(line)
+        except ValueError as exc:
+            msg = f"invalid JSON Lines record at line {line_number}: {exc}"
+            raise ValueError(msg) from exc
+        record_count += 1
+    if record_count < minimum_records:
+        raise ValueError(f"expected at least {minimum_records} JSON Lines records")
+    return []
+
+
+def _load_json_document_with_format(
+    path: Path,
+    *,
+    allow_jsonl: bool = False,
+) -> tuple[object, JsonDocumentFormat]:
+    """Parse strict JSON, JSONC, or explicitly scoped JSON Lines.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        JSON, JSONC, or JSON Lines file to parse.
+    allow_jsonl : bool, optional
+        Whether a ``.json`` file may use JSON Lines fallback recognition.
+
+    Returns
+    -------
+    tuple[object, JsonDocumentFormat]
+        Parsed value and the syntax format accepted for the source.
+
+    Raises
+    ------
+    ValueError
+        If the enabled JSON formats do not parse the source.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        msg = f"Unsupported JSON document in {path}: input is not UTF-8"
+        raise ValueError(msg) from exc
+
+    if path.suffix == ".jsonl":
+        try:
+            return _parse_jsonl_text(text, minimum_records=1), "jsonl"
+        except ValueError as exc:
+            msg = f"Unsupported JSON Lines document in {path}: {exc}"
+            raise ValueError(msg) from exc
+
+    try:
+        document_format: JsonDocumentFormat = (
+            "jsonc" if path.suffix == ".jsonc" else "json"
+        )
+        return _parse_json_text(text), document_format
+    except ValueError as strict_error:
+        jsonc_error: ValueError | None = None
+        changed = False
+        try:
+            normalized, changed = _normalize_jsonc(text)
+        except ValueError as exc:
+            jsonc_error = exc
+        if changed:
+            try:
+                payload = _parse_json_text(normalized)
+            except ValueError as exc:
+                jsonc_error = exc
+            else:
+                return payload, "jsonc"
+        if allow_jsonl:
+            try:
+                return _parse_jsonl_text(text, minimum_records=2), "jsonl"
+            except ValueError:
+                pass
+        if jsonc_error is not None:
+            msg = f"Unsupported JSONC document in {path}: {jsonc_error}"
+            raise ValueError(msg) from jsonc_error
+        msg = f"Unsupported JSON document in {path}: {strict_error}"
+        raise ValueError(msg) from strict_error
+
+
+def _load_json_document(path: Path) -> object:
+    """
+    Parse one JSON document.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        JSON file to parse.
+
+    Returns
+    -------
+    object
+        Parsed JSON value, which may be an object, array, string, number,
+        boolean, or null.
+
+    Raises
+    ------
+    ValueError
+        If the file is not valid JSON.
+    """
+    return _load_json_document_with_format(path)[0]
+
+
+def _load_json_mapping(path: Path) -> dict[str, object]:
+    """Parse one JSON file and require an object-valued document root.
 
     Parameters
     ----------
@@ -220,38 +508,11 @@ def _load_json_mapping(path: Path) -> dict[str, object]:
     ValueError
         If the file is not valid JSON.
     """
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except JSONDecodeError as exc:
-        msg = f"Unsupported JSON document in {path}: {exc.msg}"
-        raise ValueError(msg) from exc
-
+    payload = _load_json_document(path)
     if not isinstance(payload, dict):
         msg = f"Unsupported JSON document in {path}: top-level value must be an object"
         raise TypeError(msg)
-
     return cast("dict[str, object]", payload)
-
-
-def _read_json_sniff_text(path: Path, *, limit: int = _JSON_SNIFF_BYTES) -> str:
-    """
-    Read one small decoded prefix for cheap JSON-family sniffing.
-
-    Parameters
-    ----------
-    path : pathlib.Path
-        Candidate JSON file path.
-    limit : int, optional
-        Maximum number of bytes read from the file prefix.
-
-    Returns
-    -------
-    str
-        UTF-8-decoded text prefix used for cheap marker checks.
-    """
-    with path.open("rb") as handle:
-        prefix = handle.read(limit)
-    return prefix.decode("utf-8", errors="ignore")
 
 
 def _classify_json_path(path: Path) -> JsonFamilyOrNone:
@@ -269,60 +530,19 @@ def _classify_json_path(path: Path) -> JsonFamilyOrNone:
         Deterministic family chosen by the path rule, or ``None`` when the path
         is not conclusive.
     """
-    if path.name == "package-lock.json":
+    if path.name in {"package-lock.json", "package-lock.jsonc"}:
         return None
     if ".vscode" in path.parts:
         return None
-    if path.name == "package.json":
+    if path.name in {"package.json", "package.jsonc"}:
         return "npm_package_manifest"
-    if path.name == ".releaserc.json":
+    if path.name in {".releaserc.json", ".releaserc.jsonc"}:
         return "semantic_release_config"
-    if path.suffix == ".json" and (
+    if path.suffix in {".json", ".jsonc"} and (
         path.parent.name == "schema" or "schema" in path.stem.lower()
     ):
         return "json_schema"
     return None
-
-
-def _sniff_json_path_candidate(path: Path) -> bool:
-    """
-    Decide whether one JSON path is worth a full parse.
-
-    Parameters
-    ----------
-    path : pathlib.Path
-        Candidate JSON file path.
-
-    Returns
-    -------
-    bool
-        ``True`` when the path or a shallow text prefix suggests one supported
-        JSON family.
-    """
-    path_family = _classify_json_path(path)
-    if path_family == "npm_package_manifest":
-        return True
-    if path_family == "semantic_release_config":
-        return True
-
-    try:
-        sniff = _read_json_sniff_text(path)
-    except OSError:
-        return False
-
-    if path_family == "json_schema":
-        return any(marker in sniff for marker in _JSON_SCHEMA_MARKERS)
-
-    marker_groups = (
-        _JSON_SCHEMA_MARKERS,
-        _PACKAGE_MANIFEST_MARKERS,
-        _SEMANTIC_RELEASE_MARKERS,
-    )
-    if any(marker in sniff for group in marker_groups for marker in group):
-        return True
-    compound_value_markers = ('": {', '":[', '":{', '": [')
-    compound_count = sum(sniff.count(marker) for marker in compound_value_markers)
-    return compound_count >= 2 or '"$ref"' in sniff
 
 
 def _is_json_schema_document(payload: dict[str, object]) -> bool:
@@ -566,8 +786,10 @@ def _classify_json_document(path: Path, payload: dict[str, object]) -> JsonFamil
 
 def _classify_json_document_with_facets(
     path: Path,
-    payload: dict[str, object],
-) -> JsonClassification | None:
+    payload: object,
+    *,
+    document_format: JsonDocumentFormat = "json",
+) -> JsonClassification:
     """
     Classify one JSON document into composable semantic facets.
 
@@ -575,26 +797,59 @@ def _classify_json_document_with_facets(
     ----------
     path : pathlib.Path
         Candidate JSON file path.
-    payload : dict[str, object]
-        Parsed object-root JSON payload.
+    payload : object
+        Parsed JSON payload.
+    document_format : {"json", "jsonc", "jsonl"}, optional
+        Syntax format accepted for the source.
 
     Returns
     -------
-    JsonClassification | None
-        Faceted classification, or ``None`` when the document is unsupported.
+    JsonClassification
+        Faceted classification for a recognized family or valid JSON document.
     """
-    family = _classify_json_document(path, payload)
+    if document_format == "jsonl":
+        return JsonClassification(
+            primary_family="generic_jsonl",
+            facets=("json", "jsonl"),
+            known_ecosystem=None,
+            evidence=("recognizer:valid_json_lines",),
+            score=0,
+        )
+
+    if path.name == "package-lock.json":
+        return JsonClassification(
+            primary_family=(
+                "generic_jsonc" if document_format == "jsonc" else "generic_json"
+            ),
+            facets=("json", "jsonc") if document_format == "jsonc" else ("json",),
+            known_ecosystem=None,
+            evidence=("filename:package_lock",),
+            score=0,
+        )
+
+    object_payload = payload if isinstance(payload, dict) else None
+    family = (
+        _classify_json_document(path, cast("dict[str, object]", object_payload))
+        if object_payload is not None
+        else None
+    )
     if family == "json_schema":
         return JsonClassification(
             primary_family=family,
-            facets=("json", "schema"),
+            facets=("json", "schema", "jsonc")
+            if document_format == "jsonc"
+            else ("json", "schema"),
             known_ecosystem=None,
             evidence=("recognizer:json_schema",),
             score=0,
         )
     if family == "npm_package_manifest":
-        facets: tuple[JsonFacet, ...] = ("json", "manifest", "package_metadata")
-        if "scripts" in payload:
+        facets: tuple[JsonFacet, ...] = (
+            ("json", "manifest", "package_metadata", "jsonc")
+            if document_format == "jsonc"
+            else ("json", "manifest", "package_metadata")
+        )
+        if object_payload is not None and "scripts" in object_payload:
             facets = (*facets, "build_configuration")
         return JsonClassification(
             primary_family=family,
@@ -606,12 +861,37 @@ def _classify_json_document_with_facets(
     if family == "semantic_release_config":
         return JsonClassification(
             primary_family=family,
-            facets=("json", "configuration", "build_configuration"),
+            facets=("json", "configuration", "build_configuration", "jsonc")
+            if document_format == "jsonc"
+            else ("json", "configuration", "build_configuration"),
             known_ecosystem="semantic_release",
             evidence=("recognizer:semantic_release_config",),
             score=0,
         )
-    return _classify_generic_manifest(path, payload)
+    if object_payload is not None:
+        manifest = _classify_generic_manifest(
+            path,
+            cast("dict[str, object]", object_payload),
+        )
+        if manifest is not None:
+            if document_format == "jsonc":
+                manifest = JsonClassification(
+                    primary_family=manifest.primary_family,
+                    facets=(*manifest.facets, "jsonc"),
+                    known_ecosystem=manifest.known_ecosystem,
+                    evidence=manifest.evidence,
+                    score=manifest.score,
+                )
+            return manifest
+    return JsonClassification(
+        primary_family=(
+            "generic_jsonc" if document_format == "jsonc" else "generic_json"
+        ),
+        facets=("json", "jsonc") if document_format == "jsonc" else ("json",),
+        known_ecosystem=None,
+        evidence=("recognizer:valid_json_document",),
+        score=0,
+    )
 
 
 def _scalar_text(value: object) -> str | None:
@@ -1332,17 +1612,17 @@ def _extract_release_declarations(
 
 def _module_docstring_for_family(
     family: JsonFamily,
-    payload: dict[str, object],
+    payload: object,
 ) -> str:
     """
     Build one module summary for the resolved JSON family.
 
     Parameters
     ----------
-    family : {"json_schema", "npm_package_manifest", "semantic_release_config", "generic_manifest"}
+    family : JsonFamily
         Resolved JSON family for the file.
-    payload : dict[str, object]
-        Parsed family payload.
+    payload : object
+        Parsed JSON value.
 
     Returns
     -------
@@ -1350,11 +1630,17 @@ def _module_docstring_for_family(
         Family-specific module summary.
     """
     if family == "json_schema":
-        return _schema_docstring(payload)
+        return _schema_docstring(cast("dict[str, object]", payload))
     if family == "npm_package_manifest":
-        return _package_docstring(payload)
+        return _package_docstring(cast("dict[str, object]", payload))
     if family == "semantic_release_config":
-        return _release_docstring(payload)
+        return _release_docstring(cast("dict[str, object]", payload))
+    if family == "generic_json":
+        return "Valid JSON document."
+    if family == "generic_jsonc":
+        return "Valid JSONC document."
+    if family == "generic_jsonl":
+        return "Valid JSON Lines document."
     return "Generic JSON manifest with conservative structural evidence."
 
 
@@ -1369,7 +1655,7 @@ def _declarations_for_family(
 
     Parameters
     ----------
-    family : {"json_schema", "npm_package_manifest", "semantic_release_config", "generic_manifest"}
+    family : JsonFamily
         Resolved JSON family for the file.
     path : pathlib.Path
         JSON file being analyzed.
@@ -1403,24 +1689,28 @@ class JsonAnalyzer:
 
     Notes
     -----
-    Supported families are currently:
+    Supported document families are:
 
     - JSON Schema documents
     - npm-style ``package.json`` manifests
     - semantic-release ``.releaserc.json`` files
     - conservatively recognized generic manifests
+    - valid JSON documents without a recognized domain-specific family
+    - JSONC documents with comments or trailing commas
+    - JSON Lines documents with one strict JSON value per line
 
-    Explicitly unsupported inputs include lockfiles, VS Code workspace JSONC
-    files, and generic JSON blobs without sufficient structural evidence.
+    Generic documents receive a module and JSON facet without inferred
+    domain-specific facts. Malformed JSON files fail visibly.
     """
 
     name = "json"
-    version = "5"
-    discovery_globs: tuple[str, ...] = ("*.json",)
+    version = "7"
+    discovery_globs: tuple[str, ...] = ("*.json", "*.jsonc", "*.jsonl")
     default_coverage_roots: tuple[str, ...] = ("config", ".github", "scripts")
 
     def __init__(self) -> None:
         self._path_filters = AnalyzerPathFilters()
+        self._jsonl_paths: tuple[str, ...] = ()
         self._enabled_families = frozenset(_CONFIG_FAMILY_TO_JSON_FAMILY.values())
         self._emit_dependencies = True
         self._emit_scripts = True
@@ -1451,6 +1741,11 @@ class JsonAnalyzer:
                 "emit_scripts": boolean_property(True),
                 "emit_schema_properties": boolean_property(True),
                 "emit_generic_facts": boolean_property(True),
+                "jsonl_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                },
             }
         )
 
@@ -1470,6 +1765,12 @@ class JsonAnalyzer:
         """
 
         self._path_filters = analyzer_path_filters_from_config(config)
+        jsonl_paths = config.get("jsonl_paths", [])
+        self._jsonl_paths = (
+            tuple(item for item in jsonl_paths if isinstance(item, str))
+            if isinstance(jsonl_paths, list)
+            else ()
+        )
         enabled_families = config.get("enabled_families")
         if isinstance(enabled_families, list):
             self._enabled_families = frozenset(
@@ -1563,23 +1864,40 @@ class JsonAnalyzer:
         Returns
         -------
         bool
-            ``True`` when the file belongs to a supported JSON family.
+            ``True`` when the JSON path should be routed for analysis.
         """
-        if path.suffix != ".json":
+        if path.suffix not in {".json", ".jsonc", ".jsonl"}:
             return False
-        if not _sniff_json_path_candidate(path):
-            return False
-
+        if "generic_json" in self._enabled_families:
+            return True
         try:
-            payload = _load_json_mapping(path)
+            payload, document_format = _load_json_document_with_format(
+                path,
+                allow_jsonl=self._allows_jsonl_path(path),
+            )
         except (TypeError, ValueError):
-            return False
-
-        classification = _classify_json_document_with_facets(path, payload)
-        return (
-            classification is not None
-            and classification.primary_family in self._enabled_families
+            return True
+        classification = _classify_json_document_with_facets(
+            path,
+            payload,
+            document_format=document_format,
         )
+        return classification.primary_family in self._enabled_families
+
+    def _allows_jsonl_path(self, path: Path) -> bool:
+        """Check whether a JSON path is explicitly scoped for JSON Lines.
+
+        Parameters
+        ----------
+        path : pathlib.Path
+            Candidate JSON source path.
+
+        Returns
+        -------
+        bool
+            ``True`` when a configured path pattern matches the source.
+        """
+        return any(path.match(pattern) for pattern in self._jsonl_paths)
 
     def allows_path(self, path: Path, root: Path) -> bool:
         """
@@ -1618,16 +1936,18 @@ class JsonAnalyzer:
 
         Raises
         ------
-        TypeError
-            If the parsed JSON document is not object-valued.
         ValueError
-            If ``path`` does not hold a supported JSON family.
+            If the JSON/JSONC is malformed or disabled by configuration.
         """
-        payload = _load_json_mapping(path)
-        classification = _classify_json_document_with_facets(path, payload)
-        if classification is None:
-            msg = f"Unsupported JSON document in {path}: no recognized JSON family"
-            raise ValueError(msg)
+        payload, document_format = _load_json_document_with_format(
+            path,
+            allow_jsonl=self._allows_jsonl_path(path),
+        )
+        classification = _classify_json_document_with_facets(
+            path,
+            payload,
+            document_format=document_format,
+        )
 
         if classification.primary_family not in self._enabled_families:
             msg = f"Unsupported JSON document in {path}: JSON family disabled"
@@ -1636,13 +1956,16 @@ class JsonAnalyzer:
         declarations = _declarations_for_family(
             classification.primary_family,
             path=path,
-            payload=payload,
+            payload=cast("dict[str, object]", payload),
         )
         if (
             classification.primary_family == "generic_manifest"
             and self._emit_generic_facts
         ):
-            declarations = _extract_generic_manifest_declarations(path, payload)
+            declarations = _extract_generic_manifest_declarations(
+                path,
+                cast("dict[str, object]", payload),
+            )
         declarations = (
             *declarations,
             *_extract_classification_declarations(path, classification),

@@ -43,7 +43,7 @@ Baseline evidence (immutable):
    verify their admission/dry-run contracts. Commit the validated changes and
    install and verify the resulting version. The operator runs the long campaigns.
 
-### Remaining qualification sequence
+### Original qualification sequence
 
 1. Qualify the corrected DuckDB relationship import over a fresh LLVM index;
    the retained input batch from the original failure was deleted, but the
@@ -73,8 +73,144 @@ The operator requires the benchmark to cover every valid source file in
 languages with an available analyzer. Verified deliberately erroneous fixtures
 must remain recorded as expected cases and must not cause a nonzero exit.
 Valid supported-language files and unexpected analysis failures must not be
-excluded merely to obtain a zero exit. Implementing and validating this policy
-remains future work; the changes below do not yet implement it.
+excluded merely to obtain a zero exit. Classification must be bound to pinned
+source bytes and distinguish an expected invalid fixture from a valid file with
+an analyzer defect or incomplete dependency context. New or changed failures
+must remain nonzero. The implementation after checkpoint `b9e372d` binds the
+policy to verified fixture bytes and preserves nonzero results for other gaps.
+
+The former JSON analyzer accepted only selected document families, so the CLDR negative corpus
+contains valid JSON that its `supports_path` declines. The operator's rule
+requires an explicit, truthful treatment of such valid files; a suffix or
+`supports_path` filter alone cannot establish that they were analyzed. The
+pinned CLDR checkout contains 28,973 tracked `.json` files; the old SQLite
+analyzer index attempted 85 files in that repository across selected analyzers.
+Expanding routing therefore materially increases expected time and storage.
+JSON with comments is a separate format: two tracked `.vscode/*.json` files in
+this checkout contain JSONC. The JSONC parser distinguishes
+valid JSONC from both valid strict JSON and malformed input without excluding
+all files merely because they live in `.vscode`. Focused tests include rejection
+of malformed empty-container commas. The analyzer discovers `.json` and `.jsonc`, accepts
+strict JSON and a separately labeled JSONC grammar, and reports malformed
+inputs. It imposes no new arbitrary file-size cutoff; parsing materializes each
+document in memory. Focused tests include valid documents over 32 MiB and
+malformed empty-container comma cases.
+A read-only census of all 36 pinned analyzer corpus checkouts examined 34,221
+tracked `.json` paths: Python's strict JSON decoder accepted 33,816 and rejected
+405 (341 in Zed, 27 in Nest and 20 in LLVM). The parser allowed a UTF-8 BOM;
+these are parser outcomes, not proof of deliberate invalidity or JSONC. The
+source revisions, paths, hashes and counts are retained at
+`.artifacts/analysis/benchmark-reliability-20261128-r1/json-syntax-census.json`.
+Applying the JSONC parser to those 405 strict-parser failures
+accepted 75 as JSONC and left 330 unresolved; no remaining failure was
+automatically identified as deliberate. The second receipt is
+`.artifacts/analysis/benchmark-reliability-20261128-r1/jsonc-census.json`.
+Of the 330 unresolved files, 307 are in Zed. The inspected
+`crates/vim/test_data/test_a.json` is a sequence of newline-delimited JSON
+objects, rather than a single JSON or JSONC document. Its extension alone
+does not establish that it is a deliberately malformed fixture; JSONL detection
+and the remaining files need separate, evidence-based handling.
+The pinned Zed source `crates/vim/src/test/neovim_connection.rs:477` constructs
+these `.json` paths, reads them line by line with `serde_json::from_str`, and
+writes one JSON value per line. Any `.json`-as-JSONL handling must be explicitly
+scoped to reviewed inputs; generic fallback would also accept intentionally
+invalid concatenated JSON documents.
+The analyzer adds explicit `.jsonl` discovery and a path-configured JSONL
+fallback for `.json`; generated benchmark configurations bind the Zed path.
+An additional tracked-file inventory found 338 paths with common supported
+language suffixes beneath `fixtures`, `build`, or `dist` across the 36 analyzer
+repositories; the current repository-scope policy excludes those trees. These
+are candidate inputs, not 338 files proven valid. Benchmark inclusion must keep
+Git metadata and virtual-environment boundaries intact. The same inventory
+found 61 tracked symlinks with common supported suffixes; all resolve to
+regular, tracked targets within their repositories, but target indexing and
+path-specific semantics still require verification. Links escaping the root or
+forming loops must never be followed as benchmark source inputs.
+One candidate alias, `shell-official-images/test/tests/ruby-nonroot/real-run.sh`,
+points through another symlink before reaching its tracked in-root target.
+The opt-in supports safe tracked symlink chains. The
+scoped-path predicate was checked against that pinned checkout: the
+tracked alias resolves through the chain to `test/tests/run-sh-in-container.sh`
+and is admitted when tracked file aliases are enabled. This is a path-policy
+check, not an end-to-end index of the full corpus.
+Opt-in, fingerprinted repository-scope settings cover tracked excluded-tree
+prefixes and safe tracked file aliases; fresh plans pin these settings.
+A bounded native full-index probe with tracked Python and C++ file symlinks and
+their targets indexed four distinct logical paths without failures on each of
+SQLite and DuckDB. Relative-root alias handling and consistent canonical,
+fallback and daemon traversal were reviewed: the relative-root rejection was
+fixed with a regression. Canonical traversal and daemon event filtering now
+honor the opt-in; non-Git fallback fails closed for tracked-only scope. These
+changes were subject to independent review and focused validation.
+Independent review then found a bytes/text error in the canonical Git fallback
+and an overbroad coverage fallback on unrelated Git errors. Both were corrected;
+the focused scanner suite passed 13 tests. These do not replace the full gate.
+
+The five retained failure witnesses below are candidate expected-invalid cases,
+not blanket exclusions. CPython's `Lib/test/test_tokenize.py` asserts
+`SyntaxError` for the two bad-coding files; `Lib/test/test_utf8source.py`
+exercises the bad-PEP-3120 file. Django's
+`tests/test_runner/test_discover_runner.py` explicitly imports the syntax-error
+fixture to test failure handling. LLVM's `shtest-encoding.py` identifies its
+non-decodable bytes in a source comment. Source-byte SHA-256 identities:
+
+| Corpus-relative file | SHA-256 |
+| --- | --- |
+| CPython `Lib/test/tokenizedata/bad_coding.py` | `ffd93515dbe0bc61779aafb3cdf11e4c32d229e120139bfc38d3ea54b95a76e3` |
+| CPython `Lib/test/tokenizedata/bad_coding2.py` | `8cf248d2b943c380e0f50a3b80293de6d739f8a6a7ebfc182d81ee7663e04aa1` |
+| CPython `Lib/test/tokenizedata/badsyntax_pep3120.py` | `8d39a6286aca58ab1a43ffd9f84e0758243334f579c6a7e3c082cf55a96a9f6d` |
+| Django `tests/test_runner_apps/tagged/tests_syntax_error.py` | `4c2711a05b298e58d205a524b13175da984cc4bf94d7056d50836fb4eb6aba52` |
+| LLVM `llvm/utils/lit/tests/shtest-encoding.py` | `5efbc4d48882e997bb1e7f3d9f1a71c1c925f96f2868078fa25520e3e7a6d15e` |
+
+An independent Python `compile()` check of the pinned bytes raises
+`SyntaxError` for each of these five files. This confirms the failure shape but
+does not, by itself, prove intent; intent is supported by the upstream test
+references and fixture comment above.
+
+### Implementation checkpoint
+
+- Generic JSON and JSONC routing, tracked-source scope, and exact
+  expected-invalid handling have been implemented. An earlier combined focused
+  run passed 168 tests; a later JSON-only run passed 39. Ruff and format checks
+  passed, the quality-policy tests passed after updating moved suppression
+  locations, and targeted mypy passed for the scanner, scope, configuration
+  and runner modules. The full gate recorded below applies only to
+  checkpoint commit `b9e372d`, not to the later implementation.
+- Two plan-only preparations are retained under
+  `.artifacts/benchmarks/test-material/expected-invalid-analyzer-20261128-r1/`
+  and `.artifacts/benchmarks/test-material/expected-invalid-stress-20261128-r1/`.
+  They include the five and four applicable Python fixtures respectively,
+  source-scope settings and provenance. **Do not run them yet:** runner
+  eligibility still lacks reliable analyzer inventory at index time, and
+  additional parser/JSON findings remain unclassified.
+  The retained `cov --json` output has per-analyzer `discovery_globs`; the
+  ordinary `caps --json` and index responses do not. `_run_coverage` invokes
+  the source audit and reads an existing generation when present. A fresh
+  pre-index coverage probe is a candidate, but its behavior, cost and exact
+  active-config provenance need a targeted test before integration.
+- The plain-text analyzer advertises `*.txt` but applies a documentation-only
+  path policy. A read-only inventory of the 36 pinned repositories found 6,277
+  tracked `.txt` paths, of which the default text path policy accepts 804 and
+  declines 5,473, before repository-scope filtering. These counts are not an
+  assertion that every text file is source code. Any all-analyzer coverage
+  claim must explicitly account for the text analyzer's narrower contract.
+- A read-only tracked-file census found extensionless shebang candidates across
+  the 36 analyzer corpora: 493 shell, 63 Python, seven JavaScript/Node and 44
+  other interpreters. The benchmark scope enumerates tracked paths
+  and offers recognizable extensionless shell, Python and Node shebangs to the
+  corresponding analyzers. These are candidates, not files proven valid; a
+  shebang alone does not establish correctness.
+- The new tracked-scope opt-in was tested on Python/C++ symlink aliases and both
+  backends. Canonical traversal and daemon events now honor it, while non-Git
+  fallback fails closed. The fresh-index
+  automatic-refresh trigger from the historical stress run remains unproven.
+- No new stress, analyzer or paired benchmark has been executed.
+
+The detailed retained analyzer triage contains 5,424 parser-recovery
+path/reason pairs under a directory named `test`, `tests`, or `fixtures`, and
+2,356 elsewhere. A test-directory name does not establish that a file is
+deliberately invalid; each candidate needs its own evidence and changed bytes
+must invalidate any expectation.
 
 ### Earlier exit-status alternatives
 
@@ -166,7 +302,9 @@ choice for intentional limitations in the unchanged full corpus:
   findings. Thus the original full-corpus plan cannot presently be expected to
   return 0 under the current strict partial-coverage rule. A smaller declared
   scope or a manifest-bound, exact diagnostic acceptance policy would change
-  what a zero exit means; neither has been adopted by this ledger.
+  what a zero exit means. This describes the checkpoint before the exact
+  expected-invalid policy recorded above was implemented; it does not waive
+  any other partial-coverage finding.
 - A bounded include investigation found that four C++ inih files resolve their
   local headers but report uncaptured system headers, consistent with the
   documented repository-bound include contract. LLVM's campaign configuration
@@ -210,5 +348,25 @@ choice for intentional limitations in the unchanged full corpus:
   The full repository gate then exited 0: 3,517 passed, 10 skipped and 87%
   coverage; its fresh index had no failed files and reported two C++
   include-context issues. These checks do not establish campaign completion.
-- Investigation and implementation in progress. No fresh full campaign has
-  been run, and no exit-zero outcome is yet established.
+- No fresh full campaign has been run, and no exit-zero outcome is established.
+- The subsequent source-scope and expected-invalid changes passed 129 focused
+  configuration, scanner, daemon, architecture and JSON tests, plus 72 runner
+  tests. Plan-only analyzer, paired and stress preparations under the distinct
+  `expected-invalid-*-final-20261129-r1` identities validated their generated
+  configurations and source bindings. They did not execute a campaign; the
+  five reviewed invalid fixtures are not an exhaustive classification, and
+  unexpected or unverified findings remain nonzero. The first repository-wide
+  gate for this batch found seven stale test/catalog expectations after 3,565
+  tests passed and 10 were skipped. The stale test expectations and generated
+  installer catalog were corrected, and the affected focused rerun passed 17 tests.
+- Independent review found that a resumed full-index checkpoint did not restore
+  verified-fixture eligibility, and that incremental indexing could inherit it
+  despite a newly reported coverage issue. The checkpoint now restores the
+  recorded eligibility; inheritance requires an explicit zero issue count.
+  Unknown or new issues remain partial and nonzero. The runner and hygiene
+  focused suites passed 75 tests after the corrections.
+- The final workflow preflight passed, including Semgrep and the fresh-index
+  docstring audit. The full repository gate exited 0 with 3,573 tests passed,
+  10 skipped and 87% coverage. Its fresh index had no failed files and retained
+  two C++ include-context issues. These results validate the implementation,
+  not the outcome or semantic coverage of the unrun campaigns.

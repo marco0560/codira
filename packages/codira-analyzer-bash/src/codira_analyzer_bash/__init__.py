@@ -53,6 +53,7 @@ from codira.plugin_config import (
     analyzer_path_filters_from_config,
     boolean_property,
     plugin_configuration_fingerprint,
+    shebang_interpreter,
 )
 
 _BASH_SUFFIXES = {".sh", ".bash"}
@@ -528,7 +529,7 @@ class BashAnalyzer:
     """
 
     name = "bash"
-    version = "3"
+    version = "4"
     discovery_globs: tuple[str, ...] = ("*.sh", "*.bash")
     default_coverage_roots: tuple[str, ...] = ("scripts",)
 
@@ -639,9 +640,16 @@ class BashAnalyzer:
         Returns
         -------
         bool
-            ``True`` when the file is a ``.sh`` or ``.bash`` source file.
+        ``True`` for a ``.sh``/``.bash`` file or an extensionless file with a
+        recognized Bash or POSIX shell shebang.
         """
-        return path.suffix in _BASH_SUFFIXES
+        if path.suffix in _BASH_SUFFIXES:
+            return True
+        return not path.suffix and shebang_interpreter(path) in {
+            "bash",
+            "sh",
+            "dash",
+        }
 
     def allows_path(self, path: Path, root: Path) -> bool:
         """

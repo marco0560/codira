@@ -244,3 +244,31 @@ def test_javascript_analyzer_is_deterministic_across_supported_extensions(
         second = analyzer.analyze_file(source, tmp_path)
 
         assert first == second
+
+
+def test_javascript_analyzer_recognizes_extensionless_node_shebangs(
+    tmp_path: Path,
+) -> None:
+    """Recognize extensionless Node entry points and reject malformed lines.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary directory for source candidates.
+
+    Returns
+    -------
+    None
+        Only valid JavaScript runtimes are accepted.
+    """
+    node_script = tmp_path / "node-script"
+    malformed = tmp_path / "malformed-script"
+    other = tmp_path / "other-script"
+    node_script.write_text("#!/usr/bin/env node\nconsole.log(1)\n", encoding="utf-8")
+    malformed.write_text('#!/usr/bin/env -S "node\nconsole.log(1)\n', encoding="utf-8")
+    other.write_text("#!/usr/bin/env python3\nprint(1)\n", encoding="utf-8")
+
+    analyzer = JavaScriptAnalyzer()
+    assert analyzer.supports_path(node_script)
+    assert not analyzer.supports_path(malformed)
+    assert not analyzer.supports_path(other)

@@ -23,8 +23,12 @@ import shutil
 import subprocess
 from typing import TYPE_CHECKING
 
+from codira.config import load_effective_config
 from codira.contracts import PathFilteredAnalyzer
-from codira.repository_scope import is_repository_scope_excluded
+from codira.repository_scope import (
+    is_repository_scope_excluded,
+    is_scoped_source_excluded,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -258,22 +262,119 @@ def iter_project_files(
     repositories, the function falls back to a filesystem scan filtered by
     ``.gitignore`` rules.
     """
+    source_scope = load_effective_config(root=root).repository_scope
+    globs = discovery_file_globs(analyzers)
     try:
         result = subprocess.run(
-            [GIT_EXE, "ls-files", "--cached", *discovery_file_globs(analyzers)],
+            [GIT_EXE, "ls-files", "--cached", "-z", "--", *globs],
             cwd=root,
             capture_output=True,
-            text=True,
+            text=False,
             check=True,
         )
-
-        files = [
-            root / line.strip() for line in result.stdout.splitlines() if line.strip()
-        ]
+        tracked_paths = {
+            item.decode("utf-8", errors="surrogateescape")
+            for item in result.stdout.split(b"\0")
+            if item
+        }
+        if source_scope.include_all_tracked_analyzer_paths:
+            all_paths_result = subprocess.run(
+                [GIT_EXE, "ls-files", "--cached", "-z"],
+                cwd=root,
+                capture_output=True,
+                text=False,
+                check=True,
+            )
+            tracked_paths.update(
+                item.decode("utf-8", errors="surrogateescape")
+                for item in all_paths_result.stdout.split(b"\0")
+                if item
+            )
+        if source_scope.include_tracked_paths:
+            included_result = subprocess.run(
+                [
+                    GIT_EXE,
+                    "ls-files",
+                    "--cached",
+                    "-z",
+                    "--",
+                    *(
+                        f":(literal){path}"
+                        for path in source_scope.include_tracked_paths
+                    ),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=False,
+                check=True,
+            )
+            tracked_paths.update(
+                item.decode("utf-8", errors="surrogateescape")
+                for item in included_result.stdout.split(b"\0")
+                if item
+            )
+        selected_paths = set(tracked_paths)
+        if source_scope.include_tracked_file_symlinks:
+            aliases_result = subprocess.run(
+                [GIT_EXE, "ls-files", "--cached", "-z"],
+                cwd=root,
+                capture_output=True,
+                text=False,
+                check=True,
+            )
+            alias_paths = {
+                item.decode("utf-8", errors="surrogateescape")
+                for item in aliases_result.stdout.split(b"\0")
+                if item
+            }
+            alias_paths = {
+                relative for relative in alias_paths if (root / relative).is_symlink()
+            }
+            selected_paths.update(alias_paths)
+            tracked_paths.update(alias_paths)
+            target_paths: set[str] = set()
+            for relative in alias_paths:
+                candidate = root / relative
+                if not candidate.is_symlink():
+                    continue
+                try:
+                    target = candidate.resolve(strict=True).relative_to(root.resolve())
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                target_paths.add(target.as_posix())
+            if target_paths:
+                targets_result = subprocess.run(
+                    [
+                        GIT_EXE,
+                        "ls-files",
+                        "--cached",
+                        "-z",
+                        "--",
+                        *(f":(literal){path}" for path in sorted(target_paths)),
+                    ],
+                    cwd=root,
+                    capture_output=True,
+                    text=False,
+                    check=True,
+                )
+                tracked_paths.update(
+                    item.decode("utf-8", errors="surrogateescape")
+                    for item in targets_result.stdout.split(b"\0")
+                    if item
+                )
+        files = [root / relative for relative in selected_paths]
         supported_files = [
             path
             for path in sorted(files)
-            if not is_repository_scope_excluded(path, root)
+            if not is_scoped_source_excluded(
+                path,
+                root,
+                include_tracked_paths=source_scope.include_tracked_paths,
+                include_tracked_file_symlinks=(
+                    source_scope.include_tracked_file_symlinks
+                ),
+                tracked_paths=tracked_paths,
+            )
             and any(
                 analyzer_accepts_path(analyzer, path, root) for analyzer in analyzers
             )
@@ -283,15 +384,25 @@ def iter_project_files(
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         # fallback only if git is unavailable or not a repository
         if isinstance(exc, subprocess.CalledProcessError):
-            stderr = (exc.stderr or "").lower()
+            stderr = (exc.stderr or b"").decode("utf-8", errors="replace").lower()
             if "not a git repository" not in stderr:
                 raise
+        if (
+            source_scope.include_tracked_paths
+            or source_scope.include_tracked_file_symlinks
+            or source_scope.include_all_tracked_analyzer_paths
+        ):
+            message = (
+                "Configured repository source scope requires Git tracked paths; "
+                "filesystem fallback cannot safely apply it."
+            )
+            raise RuntimeError(message) from exc
 
         return iter(
             sorted(
                 _iter_source_files(
                     root,
-                    discovery_globs=discovery_file_globs(analyzers),
+                    discovery_globs=globs,
                     analyzers=analyzers,
                 )
             )
@@ -372,29 +483,80 @@ def iter_canonical_project_files(root: Path) -> Iterator[Path]:
         If ``git ls-files`` fails for a reason other than "not a git
         repository".
     """
+    source_scope = load_effective_config(root=root).repository_scope
     try:
         result = subprocess.run(
-            [GIT_EXE, "ls-files", "--cached", "--", *CANONICAL_SOURCE_DIRS],
+            [GIT_EXE, "ls-files", "--cached", "-z"],
             cwd=root,
             capture_output=True,
-            text=True,
+            text=False,
             check=True,
         )
-        files = [
-            root / line.strip() for line in result.stdout.splitlines() if line.strip()
-        ]
+        tracked_paths = {
+            item.decode("utf-8", errors="surrogateescape")
+            for item in result.stdout.split(b"\0")
+            if item
+        }
+        selected_paths = {
+            relative
+            for relative in tracked_paths
+            if any(
+                relative == dirname or relative.startswith(f"{dirname}/")
+                for dirname in CANONICAL_SOURCE_DIRS
+            )
+            or source_scope.include_all_tracked_analyzer_paths
+            or any(
+                relative == prefix or relative.startswith(f"{prefix.rstrip('/')}/")
+                for prefix in source_scope.include_tracked_paths
+            )
+        }
+        if source_scope.include_tracked_file_symlinks:
+            selected_paths.update(
+                relative
+                for relative in tracked_paths
+                if (root / relative).is_symlink()
+                and any(
+                    relative == dirname or relative.startswith(f"{dirname}/")
+                    for dirname in CANONICAL_SOURCE_DIRS
+                )
+            )
+        files = [root / relative for relative in selected_paths]
         return iter(
             sorted(
                 path
                 for path in files
-                if path.is_file() and not is_repository_scope_excluded(path, root)
+                if path.is_file()
+                and not is_scoped_source_excluded(
+                    path,
+                    root,
+                    include_tracked_paths=source_scope.include_tracked_paths,
+                    include_tracked_file_symlinks=(
+                        source_scope.include_tracked_file_symlinks
+                    ),
+                    tracked_paths=tracked_paths,
+                )
             )
         )
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         if isinstance(exc, subprocess.CalledProcessError):
-            stderr = (exc.stderr or "").lower()
+            raw_stderr = exc.stderr or b""
+            stderr = (
+                raw_stderr.decode("utf-8", errors="replace")
+                if isinstance(raw_stderr, bytes)
+                else raw_stderr
+            ).lower()
             if "not a git repository" not in stderr:
                 raise
+        if (
+            source_scope.include_tracked_paths
+            or source_scope.include_tracked_file_symlinks
+            or source_scope.include_all_tracked_analyzer_paths
+        ):
+            message = (
+                "Configured repository source scope requires Git tracked paths; "
+                "canonical filesystem fallback cannot safely apply it."
+            )
+            raise RuntimeError(message) from exc
 
         return iter(sorted(_iter_canonical_files_from_filesystem(root)))
 
@@ -413,24 +575,62 @@ def iter_coverage_project_files(root: Path, patterns: Sequence[str]) -> Iterator
     -------
     collections.abc.Iterator[pathlib.Path]
         Sorted matching tracked files, with filesystem fallback outside Git.
+
+    Raises
+    ------
+    subprocess.CalledProcessError
+        If Git fails for a reason other than the root not being a repository.
+    RuntimeError
+        If tracked-path scope opt-ins are configured but Git cannot provide
+        the tracked-path inventory required to enforce them.
     """
 
+    source_scope = load_effective_config(root=root).repository_scope
     try:
         result = subprocess.run(
-            [GIT_EXE, "ls-files", "--cached"],
+            [GIT_EXE, "ls-files", "--cached", "-z"],
             cwd=root,
             capture_output=True,
-            text=True,
+            text=False,
             check=True,
         )
-        files: Iterator[Path] = iter(
-            root / line for line in result.stdout.splitlines() if line
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError):
+        tracked_paths = {
+            item.decode("utf-8", errors="surrogateescape")
+            for item in result.stdout.split(b"\0")
+            if item
+        }
+        files: Iterator[Path] = iter(root / line for line in tracked_paths)
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            raw_stderr = exc.stderr or b""
+            stderr = (
+                raw_stderr.decode("utf-8", errors="replace")
+                if isinstance(raw_stderr, bytes)
+                else raw_stderr
+            ).lower()
+            if "not a git repository" not in stderr:
+                raise
+        if (
+            source_scope.include_tracked_paths
+            or source_scope.include_tracked_file_symlinks
+            or source_scope.include_all_tracked_analyzer_paths
+        ):
+            message = (
+                "Configured repository source scope requires Git tracked paths; "
+                "coverage filesystem fallback cannot safely apply it."
+            )
+            raise RuntimeError(message) from exc
         files = root.rglob("*")
+        tracked_paths = set()
     matches: list[Path] = []
     for path in files:
-        if not path.is_file() or is_repository_scope_excluded(path, root):
+        if not path.is_file() or is_scoped_source_excluded(
+            path,
+            root,
+            include_tracked_paths=source_scope.include_tracked_paths,
+            include_tracked_file_symlinks=(source_scope.include_tracked_file_symlinks),
+            tracked_paths=tracked_paths,
+        ):
             continue
         if not patterns:
             continue

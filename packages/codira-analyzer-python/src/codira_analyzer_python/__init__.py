@@ -53,6 +53,7 @@ from codira.plugin_config import (
     analyzer_path_filters_from_config,
     boolean_property,
     plugin_configuration_fingerprint,
+    shebang_interpreter,
 )
 from codira.models import DocumentationArtifact
 from codira.models import AnalysisCoverageState, AnalysisDiagnostic, AnalysisStatus
@@ -970,7 +971,7 @@ class PythonAnalyzer:
     """
 
     name = "python"
-    version = "13"
+    version = "14"
     discovery_globs: tuple[str, ...] = ("*.py",)
     default_coverage_roots: tuple[str, ...] = ("src", "tests", "scripts")
 
@@ -1121,7 +1122,15 @@ class PythonAnalyzer:
         bool
             ``True`` when the file is a Python source file.
         """
-        return path.suffix == ".py"
+        if path.suffix == ".py":
+            return True
+        if path.suffix:
+            return False
+        interpreter = shebang_interpreter(path)
+        return bool(
+            interpreter
+            and (interpreter.startswith("python") or interpreter.startswith("pypy"))
+        )
 
     def allows_path(self, path: Path, root: Path) -> bool:
         """

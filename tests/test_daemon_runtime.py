@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import subprocess
 from threading import Event
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from watchfiles import Change
@@ -38,6 +39,7 @@ from codira.daemon import (
     DaemonState,
     build_watch_filter,
     run_foreground_daemon,
+    runtime as runtime_module,
 )
 from codira.git import is_git_ignored
 
@@ -81,6 +83,59 @@ def test_build_watch_filter_applies_configured_scope_and_internal_exclusions(
     assert not watch_filter(Change.modified, str(tmp_path / "tests" / "test_main.py"))
     assert not watch_filter(Change.modified, str(tmp_path / ".codira" / "index.db"))
     assert not watch_filter(Change.modified, str(tmp_path / ".git" / "HEAD"))
+
+
+def test_build_watch_filter_honors_tracked_source_scope_and_alias_chain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trigger reconciliation for tracked opted-in paths and safe aliases.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary Git repository with tracked source aliases.
+    monkeypatch : pytest.MonkeyPatch
+        Supplies a repository-scope opt-in.
+
+    Returns
+    -------
+    None
+        The assertions verify tracked aliases trigger indexing and unsafe paths do not.
+    """
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    fixture = tmp_path / "tests/fixtures/valid.py"
+    target = tmp_path / "src/target.py"
+    fixture.parent.mkdir(parents=True)
+    target.parent.mkdir(parents=True)
+    fixture.write_text("pass\n", encoding="utf-8")
+    target.write_text("pass\n", encoding="utf-8")
+    alias = tmp_path / "src/alias.py"
+    chain = tmp_path / "src/chain.py"
+    alias.symlink_to("target.py")
+    chain.symlink_to("alias.py")
+    subprocess.run(["git", "add", "-f", "."], cwd=tmp_path, check=True)
+    scope = SimpleNamespace(
+        include_tracked_paths=("tests/fixtures",),
+        include_tracked_file_symlinks=True,
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "load_effective_config",
+        lambda *, root: SimpleNamespace(repository_scope=scope),
+    )
+    watch_filter = build_watch_filter(
+        tmp_path,
+        DaemonConfig(enabled=True),
+    )
+
+    assert watch_filter(Change.modified, str(fixture))
+    assert watch_filter(Change.modified, str(chain))
+    assert not watch_filter(
+        Change.modified,
+        str(tmp_path / "tests/fixtures/untracked.py"),
+    )
+    assert not watch_filter(Change.modified, str(tmp_path.parent / "escape.py"))
 
 
 def test_run_foreground_daemon_drives_debounced_batches_and_head_checks(

@@ -284,7 +284,7 @@ def test_index_cli_prints_coverage_issues(
         The test asserts uncovered canonical files are printed in the summary.
     """
     python_module = tmp_path / "src" / "sample.py"
-    config_file = tmp_path / "scripts" / "build.json"
+    config_file = tmp_path / "scripts" / "build.yaml"
     _write_module(
         python_module,
         'def demo():\n    """Return a constant."""\n    return 1\n',
@@ -299,8 +299,8 @@ def test_index_cli_prints_coverage_issues(
     captured = capsys.readouterr()
     assert "Coverage issues: 1" in captured.out
     assert (
-        "coverage: .json x1 in scripts "
-        "(.json, "
+        "coverage: .yaml x1 in scripts "
+        "(.yaml, "
         "no registered analyzer accepts this file type/content combination)"
     ) in captured.out
 
@@ -329,7 +329,7 @@ def test_coverage_cli_reports_uncovered_canonical_files(
         canonical files and exits non-zero for incomplete coverage.
     """
     python_module = tmp_path / "src" / "sample.py"
-    config_file = tmp_path / "scripts" / "build.json"
+    config_file = tmp_path / "scripts" / "build.yaml"
     _write_module(
         python_module,
         'def demo():\n    """Return a constant."""\n    return 1\n',
@@ -345,8 +345,8 @@ def test_coverage_cli_reports_uncovered_canonical_files(
     assert "Coverage complete: no" in captured.out
     assert "Active analyzers:" in captured.out
     assert (
-        "coverage: .json x1 in scripts "
-        "(.json, "
+        "coverage: .yaml x1 in scripts "
+        "(.yaml, "
         "no registered analyzer accepts this file type/content combination)"
     ) in captured.out
     assert not get_db_path(tmp_path).exists()
@@ -375,12 +375,12 @@ def test_coverage_cli_groups_text_output_by_suffix_and_directory(
         The test asserts text coverage output summarizes repeated suffixes
         across canonical directories.
     """
-    src_json = tmp_path / "src" / "schema.json"
-    tests_json = tmp_path / "tests" / "fixtures" / "sample.json"
-    src_json.parent.mkdir(parents=True, exist_ok=True)
-    tests_json.parent.mkdir(parents=True, exist_ok=True)
-    src_json.write_text('{"name": "demo"}\n', encoding="utf-8")
-    tests_json.write_text('{"name": "fixture"}\n', encoding="utf-8")
+    src_yaml = tmp_path / "src" / "schema.yaml"
+    tests_yaml = tmp_path / "tests" / "fixtures" / "sample.yaml"
+    src_yaml.parent.mkdir(parents=True, exist_ok=True)
+    tests_yaml.parent.mkdir(parents=True, exist_ok=True)
+    src_yaml.write_text("name: demo\n", encoding="utf-8")
+    tests_yaml.write_text("name: fixture\n", encoding="utf-8")
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["codira", "cov"])
@@ -389,8 +389,8 @@ def test_coverage_cli_groups_text_output_by_suffix_and_directory(
     captured = capsys.readouterr()
     assert "Coverage issues: 1" in captured.out
     assert (
-        "coverage: .json x1 in src "
-        "(.json, no registered analyzer accepts this file type/content combination)"
+        "coverage: .yaml x1 in src "
+        "(.yaml, no registered analyzer accepts this file type/content combination)"
     ) in captured.out
 
 
@@ -712,7 +712,7 @@ def test_index_cli_emits_json(
         enabled.
     """
     python_module = tmp_path / "src" / "sample.py"
-    config_file = tmp_path / "scripts" / "build.json"
+    config_file = tmp_path / "scripts" / "build.yaml"
     _write_module(
         python_module,
         'def demo():\n    """Return a constant."""\n    return 1\n',
@@ -757,7 +757,7 @@ def test_index_cli_emits_json(
         {
             "path": str(config_file),
             "directory": "scripts",
-            "suffix": ".json",
+            "suffix": ".yaml",
             "reason": "no registered analyzer accepts this file type/content combination",
         }
     ]

@@ -306,6 +306,28 @@ class IndexCoverageConfig:
 
 
 @dataclass(frozen=True)
+class RepositoryScopeConfig:
+    """Narrowly opt tracked source paths into normally excluded trees.
+
+    Parameters
+    ----------
+    include_tracked_paths : tuple[str, ...]
+        Repository-relative directory prefixes under ``fixtures``, ``build``,
+        or ``dist`` whose tracked files may be considered for indexing.
+    include_tracked_file_symlinks : bool
+        Whether supported tracked file symlinks with safe, tracked in-root
+        regular-file targets may be indexed under their alias paths.
+    include_all_tracked_analyzer_paths : bool
+        Whether all tracked paths are candidates for analyzer path checks,
+        including extensionless or otherwise non-globbed source files.
+    """
+
+    include_tracked_paths: tuple[str, ...] = ()
+    include_tracked_file_symlinks: bool = False
+    include_all_tracked_analyzer_paths: bool = False
+
+
+@dataclass(frozen=True)
 class DaemonConfig:
     """Configure the optional automatic-indexing daemon.
 
@@ -383,6 +405,8 @@ class CodiraConfig:
         Index analysis scheduling configuration.
     coverage : IndexCoverageConfig
         Coverage-root configuration.
+    repository_scope : RepositoryScopeConfig
+        Explicit opt-in paths for tracked source discovery.
     daemon : DaemonConfig
         Optional automatic-indexing daemon configuration.
     query_daemon : QueryDaemonConfig
@@ -397,6 +421,7 @@ class CodiraConfig:
     embeddings: EmbeddingsConfig
     index: IndexConcurrencyConfig
     coverage: IndexCoverageConfig
+    repository_scope: RepositoryScopeConfig
     daemon: DaemonConfig
     query_daemon: QueryDaemonConfig
     origins: dict[str, ConfigOrigin]
@@ -454,6 +479,11 @@ DEFAULT_CONFIG: dict[str, object] = {
             "min_files": DEFAULT_INDEX_CONCURRENCY_MIN_FILES,
         },
         "coverage": {"roots": [], "exclude_suffixes": []},
+    },
+    "repository_scope": {
+        "include_tracked_paths": [],
+        "include_tracked_file_symlinks": False,
+        "include_all_tracked_analyzer_paths": False,
     },
     "daemon": {
         "enabled": False,
@@ -655,6 +685,11 @@ _SCHEMA: dict[str, object] = {
         },
         "coverage": {"roots": list, "exclude_suffixes": list},
     },
+    "repository_scope": {
+        "include_tracked_paths": list,
+        "include_tracked_file_symlinks": bool,
+        "include_all_tracked_analyzer_paths": bool,
+    },
     "daemon": {
         "enabled": bool,
         "debounce_ms": int,
@@ -712,6 +747,7 @@ __all__ = (
     "LevelName",
     "PluginsConfig",
     "ProfileName",
+    "RepositoryScopeConfig",
     "QueryDaemonConfig",
     "_PLUGIN_CONFIG_RESERVED_KEYS",
     "_SCHEMA",

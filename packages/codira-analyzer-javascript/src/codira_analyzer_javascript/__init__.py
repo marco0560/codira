@@ -36,6 +36,7 @@ from codira.plugin_config import (
     analyzer_path_filters_from_config,
     boolean_property,
     plugin_configuration_fingerprint,
+    shebang_interpreter,
 )
 
 if TYPE_CHECKING:
@@ -569,7 +570,7 @@ class JavaScriptAnalyzer:
     """
 
     name = "javascript"
-    version = "1"
+    version = "2"
     discovery_globs: tuple[str, ...] = ("*.js", "*.jsx", "*.mjs", "*.cjs")
     default_coverage_roots: tuple[str, ...] = (
         "src",
@@ -710,7 +711,11 @@ class JavaScriptAnalyzer:
         bool
             ``True`` for JavaScript or JSX extensions only.
         """
-        return path.suffix.lower() in _SUFFIXES
+        if path.suffix.lower() in _SUFFIXES:
+            return True
+        if path.suffix:
+            return False
+        return shebang_interpreter(path) in {"node", "nodejs", "bun"}
 
     def allows_path(self, path: Path, root: Path) -> bool:
         """Apply shared path filters to a JavaScript path.

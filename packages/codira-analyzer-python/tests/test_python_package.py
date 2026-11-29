@@ -610,3 +610,33 @@ def test_python_analyzer_rebases_shadowed_module_file_stable_ids(
         "python:constant:pkg.mod:path:pkg/mod.py:VALUE"
     )
     assert package_result.module.stable_id == "python:module:pkg.mod"
+
+
+def test_python_analyzer_recognizes_extensionless_python_shebangs(
+    tmp_path: Path,
+) -> None:
+    """Recognize extensionless Python entry points without false positives.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary directory for source candidates.
+
+    Returns
+    -------
+    None
+        Only valid Python interpreter shebangs are accepted.
+    """
+    python_script = tmp_path / "python-script"
+    malformed = tmp_path / "malformed-script"
+    shell_script = tmp_path / "shell-script"
+    python_script.write_text(
+        "#!/usr/bin/env -S python3 -I\nprint(1)\n", encoding="utf-8"
+    )
+    malformed.write_text('#!/usr/bin/env -S "python3\nprint(1)\n', encoding="utf-8")
+    shell_script.write_text("#!/bin/sh\necho 1\n", encoding="utf-8")
+
+    analyzer = PythonAnalyzer()
+    assert analyzer.supports_path(python_script)
+    assert not analyzer.supports_path(malformed)
+    assert not analyzer.supports_path(shell_script)

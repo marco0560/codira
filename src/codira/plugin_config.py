@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
@@ -25,6 +26,54 @@ if TYPE_CHECKING:
 
 
 JSON_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
+
+
+def shebang_interpreter(path: Path) -> str | None:
+    """Return the command named by a well-formed executable shebang.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Candidate source file whose first line may identify an interpreter.
+
+    Returns
+    -------
+    str or None
+        Lowercase interpreter basename, or ``None`` for unreadable files,
+        malformed shebangs, and unsupported ``env`` option forms.
+    """
+    try:
+        with path.open("rb") as source:
+            first_line = source.readline(4096)
+    except OSError:
+        return None
+    if not first_line.startswith(b"#!"):
+        return None
+    try:
+        words = shlex.split(first_line[2:].decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not words:
+        return None
+
+    executable = words[0].rsplit("/", maxsplit=1)[-1].lower()
+    arguments = words[1:]
+    if executable == "env":
+        if arguments and arguments[0] == "-S":
+            arguments = arguments[1:]
+            if len(arguments) == 1:
+                try:
+                    arguments = shlex.split(arguments[0])
+                except ValueError:
+                    return None
+        while arguments and "=" in arguments[0] and not arguments[0].startswith("-"):
+            arguments = arguments[1:]
+        if arguments and arguments[0] == "--":
+            arguments = arguments[1:]
+        if not arguments or arguments[0].startswith("-"):
+            return None
+        executable = arguments[0].rsplit("/", maxsplit=1)[-1].lower()
+    return executable or None
 
 
 @dataclass(frozen=True)

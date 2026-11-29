@@ -666,7 +666,7 @@ def test_adapter_exposes_structural_query_tools(tmp_path: Path) -> None:
         for plugin in plugins
         if plugin["family"] == "analyzer" and plugin["name"] == "python"
     )
-    assert python_plugin["version"] == "13"
+    assert python_plugin["version"] == "14"
     assert python_plugin["distribution_version"] == "2.0.2"
     assert inventory["result"] == {
         "symbols": [

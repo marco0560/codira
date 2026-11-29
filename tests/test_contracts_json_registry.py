@@ -85,9 +85,9 @@ def test_json_analyzer_extracts_module_metadata_from_json_schema(
     assert result.imports == ()
 
 
-def test_json_analyzer_rejects_unclassified_json_documents(tmp_path: Path) -> None:
+def test_json_analyzer_accepts_generic_json_documents(tmp_path: Path) -> None:
     """
-    Leave generic JSON blobs unclaimed by the JSON analyzer.
+    Cover a valid generic JSON object without adding inferred domain facts.
 
     Parameters
     ----------
@@ -97,21 +97,27 @@ def test_json_analyzer_rejects_unclassified_json_documents(tmp_path: Path) -> No
     Returns
     -------
     None
-        The test asserts unsupported JSON files remain outside analyzer scope.
+        The test asserts valid generic JSON receives a module and JSON facet.
     """
     source = tmp_path / "scripts" / "build.json"
     source.parent.mkdir(parents=True)
     source.write_text('{"task": "build"}\n', encoding="utf-8")
 
-    assert JsonAnalyzer().supports_path(source) is False
+    analyzer = JsonAnalyzer()
+    assert analyzer.supports_path(source) is True
+    result = analyzer.analyze_file(source, tmp_path)
+    assert result.module.name == "scripts.build"
+    assert [(fact.kind, fact.name) for fact in result.declarations] == [
+        ("json_manifest_facet", "json")
+    ]
 
 
-def test_json_analyzer_rejects_generic_json_without_full_parse(
+def test_json_analyzer_routes_generic_json_without_parsing_twice(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
     """
-    Skip full JSON parsing for obvious unsupported generic JSON blobs.
+    Route generic JSON by extension and defer parsing to analyze_file.
 
     Parameters
     ----------
@@ -123,53 +129,47 @@ def test_json_analyzer_rejects_generic_json_without_full_parse(
     Returns
     -------
     None
-        The test asserts shallow sniffing rejects the file before a full JSON
-        parse is attempted.
+        The test asserts supports_path does no content parse when generic JSON
+        coverage is enabled.
     """
     source = tmp_path / "scripts" / "build.json"
     source.parent.mkdir(parents=True)
     source.write_text('{"task": "build"}\n', encoding="utf-8")
 
-    def _unexpected_parse(path: Path) -> dict[str, object]:
-        msg = f"_load_json_mapping should not be called for {path}"
+    def _unexpected_parse(path: Path) -> object:
+        msg = f"_load_json_document should not be called for {path}"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(json_analyzer_module, "_load_json_mapping", _unexpected_parse)
+    monkeypatch.setattr(json_analyzer_module, "_load_json_document", _unexpected_parse)
 
-    assert JsonAnalyzer().supports_path(source) is False
+    assert JsonAnalyzer().supports_path(source) is True
 
 
 def test_json_analyzer_rejects_schemaish_paths_without_schema_markers(
     tmp_path: Path,
-    monkeypatch: MonkeyPatch,
 ) -> None:
     """
-    Skip full parsing for schema-like paths that lack schema markers.
+    Treat valid JSON under schema-like paths as generic without schema markers.
 
     Parameters
     ----------
     tmp_path : pathlib.Path
         Temporary repository root for the fixture.
-    monkeypatch : pytest.MonkeyPatch
-        Fixture used to guard the full-parse helper.
-
     Returns
     -------
     None
-        The test asserts schema-name heuristics still require shallow schema
-        markers before JSON parsing begins.
+        The test asserts path hints do not misclassify or reject valid JSON.
     """
     source = tmp_path / "src" / "codira" / "schema" / "build.json"
     source.parent.mkdir(parents=True)
     source.write_text('{"task": "build"}\n', encoding="utf-8")
 
-    def _unexpected_parse(path: Path) -> dict[str, object]:
-        msg = f"_load_json_mapping should not be called for {path}"
-        raise AssertionError(msg)
-
-    monkeypatch.setattr(json_analyzer_module, "_load_json_mapping", _unexpected_parse)
-
-    assert JsonAnalyzer().supports_path(source) is False
+    analyzer = JsonAnalyzer()
+    assert analyzer.supports_path(source) is True
+    result = analyzer.analyze_file(source, tmp_path)
+    assert [(fact.kind, fact.name) for fact in result.declarations] == [
+        ("json_manifest_facet", "json")
+    ]
 
 
 def test_json_analyzer_accepts_supported_schema_on_ambiguous_path(

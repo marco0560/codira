@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "description": "Reviewed deliberate-invalid source fixtures for Codira test-material campaigns.",
+  "reference_evidence": {
+    "manifest": ".artifacts/benchmarks/test-material/analyzer-main-20261127-r1/manifest.json",
+    "manifest_sha256": "08113166b476c6ea5d1d7a9db7079027d4dbb54e73cb757b0cdb4c9a31f8de55",
+    "run_identity": ".artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/identity.json",
+    "run_identity_sha256": "91c3fa77af8587f599e475155f2bf24d70c555559a87008e0d7e282decef7133",
+    "profile": "sqlite-structural"
+  },
+  "fixtures": [
+    {
+      "repository": "python-cpython",
+      "revision": "894af95edf7d5a1b0ebdc3699889743c8f41baf1",
+      "path": "Lib/test/tokenizedata/bad_coding.py",
+      "sha256": "ffd93515dbe0bc61779aafb3cdf11e4c32d229e120139bfc38d3ea54b95a76e3",
+      "analyzer_name": "python",
+      "error_type": "SyntaxError",
+      "diagnostic": "unknown encoding for '{repository}/Lib/test/tokenizedata/bad_coding.py': uft-8",
+      "upstream_evidence": [
+        "Lib/test/test_tokenize.py",
+        "Lib/test/test_utf8source.py"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-python-cpython.toml",
+        "sha256": "eadb17b5309a2c84be84b50d9a2d244ced71357c71896537d155eabb745fb4ad"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/stages/sqlite-structural/python-cpython/index-full/attempt-1/0.stdout",
+        "sha256": "a5ba1025d232db9253ff903413ece3b733430d5cf23ce820a442bfc4d724b55c"
+      }
+    },
+    {
+      "repository": "python-cpython",
+      "revision": "894af95edf7d5a1b0ebdc3699889743c8f41baf1",
+      "path": "Lib/test/tokenizedata/bad_coding2.py",
+      "sha256": "8cf248d2b943c380e0f50a3b80293de6d739f8a6a7ebfc182d81ee7663e04aa1",
+      "analyzer_name": "python",
+      "error_type": "SyntaxError",
+      "diagnostic": "encoding problem for '{repository}/Lib/test/tokenizedata/bad_coding2.py': utf-8",
+      "upstream_evidence": [
+        "Lib/test/test_tokenize.py",
+        "Lib/test/test_utf8source.py"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-python-cpython.toml",
+        "sha256": "eadb17b5309a2c84be84b50d9a2d244ced71357c71896537d155eabb745fb4ad"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/stages/sqlite-structural/python-cpython/index-full/attempt-1/0.stdout",
+        "sha256": "a5ba1025d232db9253ff903413ece3b733430d5cf23ce820a442bfc4d724b55c"
+      }
+    },
+    {
+      "repository": "python-cpython",
+      "revision": "894af95edf7d5a1b0ebdc3699889743c8f41baf1",
+      "path": "Lib/test/tokenizedata/badsyntax_pep3120.py",
+      "sha256": "8d39a6286aca58ab1a43ffd9f84e0758243334f579c6a7e3c082cf55a96a9f6d",
+      "analyzer_name": "python",
+      "error_type": "SyntaxError",
+      "diagnostic": "invalid or missing encoding declaration for '{repository}/Lib/test/tokenizedata/badsyntax_pep3120.py'",
+      "upstream_evidence": [
+        "Lib/test/test_utf8source.py"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-python-cpython.toml",
+        "sha256": "eadb17b5309a2c84be84b50d9a2d244ced71357c71896537d155eabb745fb4ad"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/stages/sqlite-structural/python-cpython/index-full/attempt-1/0.stdout",
+        "sha256": "a5ba1025d232db9253ff903413ece3b733430d5cf23ce820a442bfc4d724b55c"
+      }
+    },
+    {
+      "repository": "python-django",
+      "revision": "2b30f6255b5ef84afbd827993643d52ef2c0963a",
+      "path": "tests/test_runner_apps/tagged/tests_syntax_error.py",
+      "sha256": "4c2711a05b298e58d205a524b13175da984cc4bf94d7056d50836fb4eb6aba52",
+      "analyzer_name": "python",
+      "error_type": "SyntaxError",
+      "diagnostic": "Python syntax errors prevent artifact extraction in {repository}/tests/test_runner_apps/tagged/tests_syntax_error.py",
+      "upstream_evidence": [
+        "tests/test_runner/test_discover_runner.py"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-python-django.toml",
+        "sha256": "a92d97544e43d6f95902429e6d853173aee616a9382fc124c36e721bff5d2d8c"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/stages/sqlite-structural/python-django/index-full/attempt-1/0.stdout",
+        "sha256": "5b696a9babc0120dadd3929d4f71b7281f10cb4037202f85202ca8b4e704c8d9"
+      }
+    },
+    {
+      "repository": "cpp-llvm-project",
+      "revision": "79230407a26e8d7de47e4c8e7b7f7b0d63bee00c",
+      "path": "llvm/utils/lit/tests/shtest-encoding.py",
+      "sha256": "5efbc4d48882e997bb1e7f3d9f1a71c1c925f96f2868078fa25520e3e7a6d15e",
+      "analyzer_name": "python",
+      "error_type": "UnicodeDecodeError",
+      "diagnostic": "'utf-8' codec can't decode byte 0xc2 in position 69: invalid continuation byte",
+      "upstream_evidence": [
+        "llvm/utils/lit/tests/shtest-encoding.py source comment"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-cpp-llvm-project.toml",
+        "sha256": "d65ccbe3f228ab74084ad8164ff6cf357d05d05097a8080dfd1b79a998af0fd3"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/stages/sqlite-structural/cpp-llvm-project/index-full/attempt-1/0.stdout",
+        "sha256": "1e2d3686c69a4a277026dcffa7e1df2c05bb92ab0359ecc1604e44944fc26967"
+      }
+    }
+  ]
+}

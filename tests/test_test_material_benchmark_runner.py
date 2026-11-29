@@ -12,11 +12,13 @@ None
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.metadata
 import json
 import platform
 import subprocess
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -310,6 +312,802 @@ def test_outcomes(
     result = RUNNER.classify_sample(argv, stdout, stderr, code)
     assert result["status"] == status
     assert result["timing_valid"] == (status in {"passed", "empty"})
+
+
+def test_expected_invalid_fixture_requires_pinned_source_and_diagnostic(
+    tmp_path: Path,
+) -> None:
+    """Accept one exact deliberate syntax failure while retaining raw evidence.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated source tree for the manifest-bound fixture.
+
+    Returns
+    -------
+    None
+        Exact identity passes; changed source, path, type, or diagnostic does not.
+    """
+    root = tmp_path / "cpython"
+    source = root / "Lib/test/tokenizedata/bad_coding.py"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"# coding: uft-8\n")
+    relative = "Lib/test/tokenizedata/bad_coding.py"
+    reason = f"unknown encoding for '{source}': uft-8"
+    fixture = {
+        "path": relative,
+        "sha256": RUNNER.digest(source),
+        "analyzer_name": "python",
+        "error_type": "SyntaxError",
+        "diagnostic": "unknown encoding for '{repository}/Lib/test/tokenizedata/bad_coding.py': uft-8",
+    }
+    repo: dict[str, Any] = {
+        "label": "cpython",
+        "path": str(root),
+        "expected_invalid_files": [fixture],
+    }
+    assert RUNNER.expected_invalid_fixtures(repo) == {relative: fixture}
+
+    sample: dict[str, Any] = {
+        "status": "partial",
+        "analysis_failures": [
+            {
+                "path": str(source),
+                "analyzer_name": "python",
+                "error_type": "SyntaxError",
+                "reason": reason,
+            }
+        ],
+        "failed_files": 1,
+        "index_coverage": {
+            "usable": True,
+            "partial": True,
+            "complete": False,
+            "failed_file_count": 1,
+            "failed_paths": [relative],
+            "issue_count": 17,
+        },
+    }
+    RUNNER.accept_expected_invalid_index(sample, repo, root)
+    assert sample["status"] == "partial"
+    assert sample["expected_invalid_fixture_status"]["eligibility"] == "eligible"
+    assert sample["expected_invalid_fixture_status"]["matched_failures"] == [
+        {**fixture, "reason": reason}
+    ]
+    assert sample["analysis_failures"][0]["reason"] == reason
+    assert sample["index_coverage"]["failed_file_count"] == 1
+    assert sample["index_coverage"]["failed_paths"] == [relative]
+    assert sample["index_coverage"]["partial"] is True
+    assert sample["index_coverage"]["issue_count"] == 17
+
+    alias = root / "Lib/test/tokenizedata/alias.py"
+    alias.symlink_to(source)
+    assert RUNNER.logical_repository_path(str(alias), root) == (
+        "Lib/test/tokenizedata/alias.py"
+    )
+    outside = tmp_path / "outside.py"
+    outside.write_bytes(source.read_bytes())
+    escape = root / "Lib/test/tokenizedata/escape.py"
+    escape.symlink_to(outside)
+    assert RUNNER.logical_repository_path(str(escape), root) is None
+    aliased: dict[str, Any] = {
+        "status": "partial",
+        "analysis_failures": [
+            {
+                "path": str(alias),
+                "analyzer_name": "python",
+                "error_type": "SyntaxError",
+                "reason": reason,
+            }
+        ],
+        "index_coverage": {
+            "partial": True,
+            "failed_file_count": 1,
+            "failed_paths": ["Lib/test/tokenizedata/alias.py"],
+        },
+    }
+    RUNNER.accept_expected_invalid_index(aliased, repo, root)
+    assert "expected_invalid_fixture_status" not in aliased
+
+    recovery_fixture = {
+        **fixture,
+        "error_type": "TreeSitterSyntaxRecovery",
+        "diagnostic": "Tree-sitter recovered from a syntax error",
+    }
+    issue_payload = tmp_path / "index.json"
+    RUNNER.write(
+        issue_payload,
+        {
+            "coverage_issues": [
+                {
+                    "path": str(source),
+                    "reason": "Tree-sitter recovered from a syntax error",
+                }
+            ]
+        },
+    )
+    recovered: dict[str, Any] = {
+        "status": "partial",
+        "stdout": str(issue_payload),
+        "analysis_failures": [],
+        "index_coverage": {
+            "partial": True,
+            "complete": False,
+            "failed_file_count": 0,
+            "failed_paths": [],
+            "issue_count": 1,
+        },
+    }
+    RUNNER.accept_expected_invalid_index(
+        recovered,
+        {**repo, "expected_invalid_files": [recovery_fixture]},
+        root,
+    )
+    assert recovered["status"] == "partial"
+    assert "expected_invalid_fixture_status" not in recovered
+    assert recovered["index_coverage"]["partial"] is True
+    assert recovered["index_coverage"]["failed_file_count"] == 0
+
+    unexpected: dict[str, Any] = {
+        **recovered,
+        "status": "partial",
+        "index_coverage": {
+            "partial": True,
+            "failed_file_count": 0,
+            "failed_paths": [],
+        },
+    }
+    RUNNER.write(
+        issue_payload,
+        {
+            "coverage_issues": [
+                {"path": str(source), "reason": "a new parser diagnostic"}
+            ]
+        },
+    )
+    RUNNER.accept_expected_invalid_index(
+        unexpected,
+        {**repo, "expected_invalid_files": [recovery_fixture]},
+        root,
+    )
+    assert unexpected["status"] == "partial"
+    assert "expected_invalid_fixture_status" not in unexpected
+
+    other_source = root / "Lib/test/tokenizedata/other.py"
+    other_source.write_bytes(source.read_bytes())
+    for field, value in (
+        ("path", "Lib/test/tokenizedata/other.py"),
+        ("analyzer_name", "javascript"),
+        ("error_type", "ParserError"),
+        ("diagnostic", "a different diagnostic"),
+    ):
+        changed = {
+            **fixture,
+            field: value,
+            "sha256": RUNNER.digest(other_source)
+            if field == "path"
+            else fixture["sha256"],
+        }
+        mismatch_repo = {**repo, "expected_invalid_files": [changed]}
+        mismatch: dict[str, Any] = {
+            "status": "partial",
+            "analysis_failures": sample["analysis_failures"],
+            "index_coverage": {
+                "partial": True,
+                "failed_file_count": 1,
+                "failed_paths": [relative],
+            },
+        }
+        RUNNER.accept_expected_invalid_index(mismatch, mismatch_repo, root)
+        assert mismatch["status"] == "partial"
+
+    source.write_bytes(b"# coding: utf-8\n")
+    with pytest.raises(ValueError, match="source digest mismatch"):
+        RUNNER.expected_invalid_fixtures(repo)
+
+
+def test_expected_invalid_cov_diagnostic_requires_exact_fixture_identity(
+    tmp_path: Path,
+) -> None:
+    """Record parser recovery only for a declared byte-identical bad fixture.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated source and retained coverage output.
+
+    Returns
+    -------
+    None
+        Exact diagnostics are annotated while nearby diagnostics stay raw.
+    """
+    root = tmp_path / "corpus"
+    source = root / "tests/bad.py"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"def broken(:\n    pass\n")
+    relative = "tests/bad.py"
+    fixture = {
+        "path": relative,
+        "sha256": RUNNER.digest(source),
+        "analyzer_name": "python",
+        "error_type": "TreeSitterSyntaxRecovery",
+        "diagnostic": "Tree-sitter recovered from a syntax error",
+    }
+    repo = {"label": "fixture", "path": str(root), "expected_invalid_files": [fixture]}
+    output = tmp_path / "cov.json"
+    RUNNER.write(
+        output,
+        {
+            "results": [
+                {
+                    "path": str(source),
+                    "reason": "Tree-sitter recovered from a syntax error",
+                },
+                {
+                    "path": str(source),
+                    "reason": "a different parser finding",
+                },
+            ]
+        },
+    )
+    sample: dict[str, Any] = {"stdout": str(output), "status": "passed"}
+    RUNNER.annotate_expected_cov_diagnostics(sample, repo, root)
+    assert sample["expected_invalid_diagnostics"] == [fixture]
+    assert sample["status"] == "passed"
+
+    changed = {**fixture, "diagnostic": "an unrelated diagnostic"}
+    mismatch: dict[str, Any] = {"stdout": str(output), "status": "passed"}
+    RUNNER.annotate_expected_cov_diagnostics(
+        mismatch, {**repo, "expected_invalid_files": [changed]}, root
+    )
+    assert "expected_invalid_diagnostics" not in mismatch
+
+
+def test_realistic_index_schema_uses_config_bound_analyzer_glob_inventory(
+    tmp_path: Path,
+) -> None:
+    """Fail closed when index evidence lacks analyzer globs for unsupported rows.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated source, index receipt and run result.
+
+    Returns
+    -------
+    None
+    The retained index schema omits analyzer capabilities. A separate inventory
+    collected under the generated config allows an unrelated unsupported suffix
+    to be skipped while the raw index result remains partial.
+    """
+    root = tmp_path / "cpython"
+    source = root / "Lib/test/tokenizedata/bad_coding.py"
+    other = root / "Lib/test/fixture.txt"
+    source.parent.mkdir(parents=True)
+    other.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(b"# coding: uft-8\n")
+    other.write_text("def good():\n    return True\n")
+    relative = "Lib/test/tokenizedata/bad_coding.py"
+    reason = f"unknown encoding for '{source}': uft-8"
+    fixture = {
+        "path": relative,
+        "sha256": RUNNER.digest(source),
+        "analyzer_name": "python",
+        "error_type": "SyntaxError",
+        "diagnostic": "unknown encoding for '{repository}/Lib/test/tokenizedata/bad_coding.py': uft-8",
+    }
+    repo: dict[str, Any] = {
+        "label": "cpython",
+        "path": str(root),
+        "expected_invalid_files": [fixture],
+    }
+    payload = {
+        "schema_version": "2.0",
+        "command": "index",
+        "status": "ok",
+        "summary": {"indexed": 1, "failed": 1},
+        "failures": [
+            {
+                "path": str(source),
+                "analyzer_name": "python",
+                "error_type": "SyntaxError",
+                "reason": reason,
+            }
+        ],
+        "coverage_issues": [
+            {
+                "path": str(source),
+                "suffix": ".py",
+                "reason": "analysis failed: " + reason,
+            },
+            {
+                "path": str(other),
+                "suffix": ".txt",
+                "reason": "no registered analyzer accepts this file type/content combination",
+            },
+        ],
+        "index_coverage": {
+            "usable": True,
+            "partial": True,
+            "complete": False,
+            "failed_file_count": 1,
+            "failed_paths": [relative],
+        },
+    }
+    receipt = tmp_path / "index.stdout"
+    RUNNER.write(receipt, payload)
+    sample = RUNNER.classify_sample(
+        ["codira", "index", "--full", "--json"],
+        receipt.read_text(),
+        "",
+        0,
+    )
+    sample["stdout"] = str(receipt)
+    raw_coverage = dict(sample["index_coverage"])
+    expected_config_digest = "b" * 64
+    inventory: dict[str, Any] = {
+        "status": "passed",
+        "revision": "a" * 40,
+        "profile": "sqlite",
+        "config_sha256": expected_config_digest,
+        "sha256": "c" * 64,
+        "analyzers": [
+            {"name": "python", "version": "1", "discovery_globs": ["**/*.py"]}
+        ],
+    }
+    repo["revision"] = "a" * 40
+    repo["expected_invalid_fixture_context"] = {
+        "plan_config_sha256": {"sqlite": expected_config_digest}
+    }
+    RUNNER.accept_expected_invalid_index(sample, repo, root, inventory)
+    assert sample["status"] == "partial"
+    assert sample["expected_invalid_fixture_status"]["eligibility"] == "eligible"
+    assert (
+        sample["expected_invalid_fixture_status"]["analyzer_inventory_sha256"]
+        == "c" * 64
+    )
+    assert (
+        sample["expected_invalid_fixture_status"]["matched_failures"][0]["path"]
+        == relative
+    )
+    assert sample["index_coverage"] == raw_coverage
+
+    missing_inventory = {**sample}
+    missing_inventory.pop("expected_invalid_fixture_status")
+    RUNNER.accept_expected_invalid_index(missing_inventory, repo, root)
+    assert (
+        missing_inventory["expected_invalid_fixture_status"]["eligibility"]
+        == "ineligible"
+    )
+    assert missing_inventory["index_coverage"] == raw_coverage
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "discovery_glob"),
+    [
+        ("package-lock.json", "package*.json"),
+        ("archive.tar.gz", "*.tar.gz"),
+        ("crates/vim/test_data/test_a.json", "**/crates/vim/test_data/*.json"),
+    ],
+)
+def test_unsupported_issue_globs_match_actual_path_not_fabricated_suffix(
+    tmp_path: Path, relative_path: str, discovery_glob: str
+) -> None:
+    """Keep name and compound-suffix issues unexpected when actual globs match.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated repository root.
+    relative_path, discovery_glob : str
+        Actual issue path and declared analyzer glob.
+
+    Returns
+    -------
+    None
+        Matching paths stay unexpected, including root-relative ``**`` rules.
+    """
+    root = tmp_path / "repo"
+    source = root / relative_path
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("{}\n")
+    matched = RUNNER.match_expected_coverage_diagnostics(
+        [
+            {
+                "path": str(source),
+                "suffix": source.suffix,
+                "reason": "no registered analyzer accepts this file type/content combination",
+            }
+        ],
+        [{"name": "json", "discovery_globs": [discovery_glob]}],
+        {},
+        root,
+    )
+    assert matched is None
+
+
+def test_extensionless_unsupported_rows_check_active_interpreter_and_readability(
+    tmp_path: Path,
+) -> None:
+    """Keep supported shebang routes and ambiguous reads ineligible.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated repository containing extensionless candidates.
+
+    Returns
+    -------
+    None
+        Python shebang and unreadable rows fail closed; plain text is skippable.
+    """
+    root = tmp_path / "repo"
+    script = root / "Tools/check"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/usr/bin/env -S python3 -I\nprint('ok')\n")
+    analyzers = [
+        {"name": "python", "discovery_globs": ["*.py"]},
+        {"name": "bash", "discovery_globs": ["*.sh"]},
+        {"name": "javascript", "discovery_globs": ["*.js"]},
+    ]
+
+    def check(path: Path) -> list[dict[str, str]] | None:
+        return RUNNER.match_expected_coverage_diagnostics(
+            [
+                {
+                    "path": str(path),
+                    "suffix": path.suffix,
+                    "reason": "no registered analyzer accepts this file type/content combination",
+                }
+            ],
+            analyzers,
+            {},
+            root,
+        )
+
+    assert check(script) is None
+
+    readme = root / "README"
+    readme.write_text("Ordinary extensionless documentation.\n")
+    assert check(readme) == []
+
+    unreadable = root / "cannot-read"
+    unreadable.mkdir()
+    assert check(unreadable) is None
+
+
+def test_analyzer_inventory_probe_binds_active_globs_to_config_and_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retain the authoritative analyzer profile without scanning corpus files.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated generated config.
+    monkeypatch : pytest.MonkeyPatch
+        Provides a deterministic child probe response.
+
+    Returns
+    -------
+    None
+        Probe argv/environment, config digest, revision and analyzer data are bound.
+    """
+    config = tmp_path / "profile.toml"
+    config.write_text("[repository_scope]\ninclude_tracked_paths = []\n")
+    observed: dict[str, Any] = {}
+
+    class Result:
+        returncode = 0
+        stdout = '[{"name":"python","version":"1.2","discovery_globs":["**/*.py"]}]'
+
+    def fake_run(argv: list[str], **kwargs: Any) -> Result:
+        observed["argv"] = argv
+        observed["env"] = kwargs["env"]
+        return Result()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    inventory = RUNNER.collect_active_analyzer_inventory(
+        tmp_path,
+        config,
+        {"XDG_CONFIG_HOME": "/campaign/profile"},
+        "d" * 40,
+        "sqlite",
+    )
+    assert inventory["status"] == "passed"
+    assert inventory["revision"] == "d" * 40
+    assert inventory["profile"] == "sqlite"
+    assert inventory["config_sha256"] == RUNNER.digest(config)
+    assert inventory["analyzers"][0]["discovery_globs"] == ["**/*.py"]
+    assert len(inventory["sha256"]) == 64
+    assert observed["env"] == {"XDG_CONFIG_HOME": "/campaign/profile"}
+    assert observed["argv"][-2:] == [str(tmp_path), str(config)]
+
+
+def test_campaign_exit_accepts_only_explicitly_eligible_expected_fixture_partial() -> (
+    None
+):
+    """Exclude eligible fixture-only partials from process failure status.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+        Unverified partials remain nonzero.
+    """
+    accepted = {
+        "key": "sqlite/repo/index-full",
+        "status": "partial",
+        "expected_invalid_fixture_status": {"eligibility": "eligible"},
+    }
+    unexpected = {"key": "sqlite/other/index-full", "status": "partial"}
+    assert RUNNER.campaign_exit_status([accepted]) == 0
+    assert RUNNER.campaign_exit_status([accepted, unexpected]) == 2
+
+
+def test_prepared_manifest_binds_reviewed_fixtures_to_revision_and_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Generate fixture declarations only from pinned receipts and source bytes.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable repository, reference artifacts, declaration and output plan.
+    monkeypatch : pytest.MonkeyPatch
+        Redirects the reviewed declaration catalog to the synthetic fixture.
+
+    Returns
+    -------
+    None
+        Fresh manifest binds the fixture, corpus revision and generated config.
+    """
+    repository = tmp_path / "corpus"
+    source = repository / "tests/bad.py"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"# coding: uft-8\n")
+    revision = "a" * 40
+    source_config = tmp_path / "reference/configs/sqlite.toml"
+    source_config.parent.mkdir(parents=True)
+    source_config.write_text("[plugins]\n")
+    reference_manifest = tmp_path / "reference/manifest.json"
+    RUNNER.write(
+        reference_manifest,
+        {
+            "repositories": [
+                {
+                    "label": "fixture",
+                    "revision": revision,
+                    "path": str(repository),
+                    "configs": {"sqlite": "configs/sqlite.toml"},
+                }
+            ]
+        },
+    )
+    run_identity = tmp_path / "reference/identity.json"
+    RUNNER.write(
+        run_identity,
+        {"configs": {"configs/sqlite.toml": RUNNER.digest(source_config)}},
+    )
+    reason = f"unknown encoding for '{source}': uft-8"
+    receipt = tmp_path / "reference/index.stdout"
+    RUNNER.write(
+        receipt,
+        {
+            "failures": [
+                {
+                    "path": str(source),
+                    "analyzer_name": "python",
+                    "error_type": "SyntaxError",
+                    "reason": reason,
+                }
+            ]
+        },
+    )
+    fixture = {
+        "repository": "fixture",
+        "revision": revision,
+        "path": "tests/bad.py",
+        "sha256": RUNNER.digest(source),
+        "analyzer_name": "python",
+        "error_type": "SyntaxError",
+        "diagnostic": "unknown encoding for '{repository}/tests/bad.py': uft-8",
+        "upstream_evidence": ["tests/test_tokenize.py"],
+        "observed_config": {
+            "path": "configs/sqlite.toml",
+            "sha256": RUNNER.digest(source_config),
+        },
+        "failure_receipt": {
+            "path": str(receipt),
+            "sha256": RUNNER.digest(receipt),
+        },
+    }
+    catalog = tmp_path / "expected-invalid-v1.json"
+    RUNNER.write(
+        catalog,
+        {
+            "schema_version": 1,
+            "reference_evidence": {
+                "manifest": str(reference_manifest),
+                "manifest_sha256": RUNNER.digest(reference_manifest),
+                "run_identity": str(run_identity),
+                "run_identity_sha256": RUNNER.digest(run_identity),
+            },
+            "fixtures": [fixture],
+        },
+    )
+    monkeypatch.setattr(RUNNER, "EXPECTED_INVALID_FIXTURE_CATALOG", catalog)
+
+    destination = tmp_path / "fresh-plan"
+    destination.mkdir()
+    target_config = destination / "configs/sqlite.toml"
+    target_config.parent.mkdir()
+    target_config.write_text("[plugins]\n")
+    spec: dict[str, Any] = {
+        "codira_root": str(tmp_path),
+        "repositories": [
+            {
+                "label": "fixture",
+                "revision": revision,
+                "path": str(repository),
+                "configs": {"sqlite": "configs/sqlite.toml"},
+            }
+        ],
+    }
+    RUNNER.prepare_expected_invalid_fixture_declarations(spec, destination)
+    repo = spec["repositories"][0]
+    assert repo["expected_invalid_files"] == [
+        {
+            key: fixture[key]
+            for key in ("path", "sha256", "analyzer_name", "error_type", "diagnostic")
+        }
+    ]
+    RUNNER.validate_expected_invalid_fixture_context(
+        destination / "manifest.json", spec, repo
+    )
+
+    target_config.write_text("[plugins]\nchanged = true\n")
+    with pytest.raises(ValueError, match="fixture context changed"):
+        RUNNER.validate_expected_invalid_fixture_context(
+            destination / "manifest.json", spec, repo
+        )
+
+
+def test_preparation_pins_tracked_source_scope_in_configs_and_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bind generated repository-scope settings to a tracked-path inventory.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable prepared-manifest root.
+    monkeypatch : pytest.MonkeyPatch
+        Supplies deterministic tracked-path scope evidence.
+
+    Returns
+    -------
+    None
+        Each output config and the full tracked inventory are pinned and verified.
+    """
+    repo = {
+        "label": "fixture",
+        "path": str(tmp_path / "repo"),
+        "revision": "b" * 40,
+        "configs": {"sqlite": "configs/sqlite.toml"},
+    }
+    record = {
+        "repository": "fixture",
+        "revision": repo["revision"],
+        "tracked_path_count": 2,
+        "tracked_path_inventory_sha256": "c" * 64,
+        "tracked_paths": ["src/main.py", "tests/fixtures/data.json"],
+        "include_tracked_paths": ["tests/fixtures"],
+        "include_tracked_file_symlinks": True,
+        "include_all_tracked_analyzer_paths": True,
+    }
+    monkeypatch.setattr(
+        RUNNER, "tracked_source_scope_record", lambda _repo: record.copy()
+    )
+    destination = tmp_path / "plan"
+    destination.mkdir()
+    spec: dict[str, Any] = {"repositories": [repo]}
+    documents = {"configs/sqlite.toml": "[plugins]\n"}
+    RUNNER.prepare_tracked_source_scope(spec, destination, documents)
+    config_digest = hashlib.sha256(
+        documents["configs/sqlite.toml"].encode()
+    ).hexdigest()
+    assert repo["repository_scope_config_sha256"] == {"sqlite": config_digest}
+    assert (
+        'include_tracked_paths = ["tests/fixtures"]' in documents["configs/sqlite.toml"]
+    )
+    assert "include_tracked_file_symlinks = true" in documents["configs/sqlite.toml"]
+    assert (
+        "include_all_tracked_analyzer_paths = true" in documents["configs/sqlite.toml"]
+    )
+    config_path = destination / "configs/sqlite.toml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(documents["configs/sqlite.toml"])
+    RUNNER.validate_tracked_source_scope(destination / "manifest.json", spec)
+
+
+def test_zed_jsonl_rule_is_narrow_and_provenance_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Apply only the reviewed Zed test-data JSONL path rule to fresh configs.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable plan output root.
+    monkeypatch : pytest.MonkeyPatch
+        Supplies the pinned source evidence record.
+
+    Returns
+    -------
+    None
+        Both profiles contain the narrow rule and provenance pins its source.
+    """
+    repo: dict[str, Any] = {
+        "label": "rust-zed",
+        "path": str(tmp_path / "zed"),
+        "revision": "e" * 40,
+        "configs": {"sqlite": "configs/sqlite.toml", "duckdb": "configs/duckdb.toml"},
+    }
+    pattern = "**/crates/vim/test_data/*.json"
+    jsonl_scope: dict[str, str] = {
+        "revision": repo["revision"],
+        "pattern": pattern,
+        "evidence_path": "crates/vim/src/test/neovim_connection.rs",
+        "evidence_lines": "477-509",
+        "evidence_sha256": "a" * 64,
+        "sample_path": "crates/vim/test_data/test_a.json",
+        "sample_sha256": "b" * 64,
+    }
+    record = {
+        "repository": "rust-zed",
+        "revision": repo["revision"],
+        "tracked_path_count": 2,
+        "tracked_path_inventory_sha256": "c" * 64,
+        "tracked_paths": [jsonl_scope["evidence_path"], jsonl_scope["sample_path"]],
+        "include_tracked_paths": [],
+        "include_tracked_file_symlinks": True,
+        "include_all_tracked_analyzer_paths": True,
+        "jsonl_scope": jsonl_scope,
+    }
+    monkeypatch.setattr(
+        RUNNER, "tracked_source_scope_record", lambda _repo: record.copy()
+    )
+    destination = tmp_path / "plan"
+    destination.mkdir()
+    spec: dict[str, Any] = {"repositories": [repo]}
+    documents = {
+        "configs/sqlite.toml": "[plugins]\n",
+        "configs/duckdb.toml": "[plugins]\n",
+    }
+    RUNNER.prepare_tracked_source_scope(spec, destination, documents)
+    assert not (tmp_path / "crates/vim/other.json").match(pattern)
+    assert (tmp_path / jsonl_scope["sample_path"]).match(pattern)
+    for content in documents.values():
+        parsed = tomllib.loads(content)
+        assert parsed["repository_scope"]["include_all_tracked_analyzer_paths"] is True
+        assert parsed["plugins"]["analyzer-json"]["jsonl_paths"] == [pattern]
+    saved = json.loads(
+        (
+            destination
+            / spec["repository_scope_inventory"]["rust-zed"]["inventory_path"]
+        ).read_text()
+    )
+    assert saved["jsonl_scope"] == jsonl_scope
+    for relative, content in documents.items():
+        path = destination / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    RUNNER.validate_tracked_source_scope(destination / "manifest.json", spec)
 
 
 def test_empty_checkpoint_resumes_without_process(
@@ -881,6 +1679,67 @@ def test_partial_checkpoint_resume_keeps_coverage(
     )
     assert Path(result["attempt_history"][0]).is_file()
     assert RUNNER.campaign_exit_status([resumed]) == 2
+
+
+def test_resumed_full_index_restores_expected_fixture_eligibility(
+    tmp_path: Path,
+) -> None:
+    """Restore verified fixture evidence before subsequent resumed stages.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable campaign and checkpoint directory.
+
+    Returns
+    -------
+    None
+        Verified fixtures retain eligibility; unknown partial coverage does not.
+    """
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"temporary_root": str(tmp_path)}))
+    campaign = RUNNER.Campaign(manifest, tmp_path / "run", True)
+    fixture_status = {
+        "eligibility": "eligible",
+        "matched_failures": [{"path": "tests/bad.py"}],
+    }
+    checkpoint = campaign.root / "stages" / "full" / "result.json"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "key": "full",
+                "status": "partial",
+                "expected_invalid_fixture_status": fixture_status,
+            }
+        )
+    )
+    campaign.command("full", ["codira", "index", "--workspace", "member", "--full"])
+    sample: dict[str, Any] = {
+        "status": "partial",
+        "index_coverage": {
+            "failed_paths": ["tests/bad.py"],
+            "failed_file_count": 1,
+            "issue_count": 0,
+        },
+    }
+    campaign.inherit_expected_fixture_status(
+        sample, ["codira", "index", "--workspace", "member"]
+    )
+    assert sample["expected_invalid_fixture_status"] == fixture_status
+    assert RUNNER.campaign_exit_status([*campaign.results, sample]) == 0
+    sample["index_coverage"]["failed_paths"] = ["tests/unverified.py"]
+    sample.pop("expected_invalid_fixture_status")
+    campaign.inherit_expected_fixture_status(
+        sample, ["codira", "index", "--workspace", "member"]
+    )
+    assert RUNNER.campaign_exit_status([*campaign.results, sample]) == 2
+    sample["index_coverage"]["failed_paths"] = ["tests/bad.py"]
+    sample["index_coverage"]["issue_count"] = 1
+    campaign.inherit_expected_fixture_status(
+        sample, ["codira", "index", "--workspace", "member"]
+    )
+    assert RUNNER.campaign_exit_status([*campaign.results, sample]) == 2
 
 
 def test_unusable_retains_original_analysis_failure() -> None:

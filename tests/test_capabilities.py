@@ -264,7 +264,7 @@ def test_capability_contract_validates_against_schema() -> None:
         if item["family"] == "analyzer" and item["name"] == "python"
     )
     assert python_plugin["provider"] == "codira-analyzer-python"
-    assert python_plugin["version"] == "13"
+    assert python_plugin["version"] == "14"
     assert python_plugin["distribution_version"] == "2.0.2"
     assert "symbol" in channels
     assert "docs" in channels

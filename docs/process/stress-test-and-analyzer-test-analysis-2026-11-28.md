@@ -8,8 +8,8 @@ The measurements also show a workload-dependent backend trade-off. On paired ana
 
 | Campaign | Run | Outcome |
 |---|---|---|
-| Stress | [fresh-20261121-duckdb-stream-r1 summary](/home/marco/Personalia/Progetti/Software/Python/codira/.artifacts/benchmarks/test-material/pending-index-stress-main-20261114-r1/runs/fresh-20261121-duckdb-stream-r1/summary.json) | Execution complete; **6 failed stages, 1,468 partial, 14 excluded** |
-| Analyzer | [analyzer-20261127-r2 summary](/home/marco/Personalia/Progetti/Software/Python/codira/.artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/summary.json) | Execution complete; **1 failed stage, 979 partial, 6 excluded** |
+| Stress | fresh-20261121-duckdb-stream-r1 summary (`.artifacts/benchmarks/test-material/pending-index-stress-main-20261114-r1/runs/fresh-20261121-duckdb-stream-r1/summary.json`) | Execution complete; **6 failed stages, 1,468 partial, 14 excluded** |
+| Analyzer | analyzer-20261127-r2 summary (`.artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/summary.json`) | Execution complete; **1 failed stage, 979 partial, 6 excluded** |
 
 Both ran Codira **2.5.3**, commit `e03e734`, on the same Gentoo host: i7-8700K, 12 logical CPUs, Python 3.13.13, with a 32 GiB cgroup memory limit. Their installed and generated Codira versions agreed. The stress run used embedding profiles; the analyzer run compared structural backends. Their workloads therefore should not be treated as interchangeable.
 
@@ -17,13 +17,13 @@ Both ran Codira **2.5.3**, commit `e03e734`, on the same Gentoo host: i7-8700K, 
 
 ### 1. DuckDB cannot persist the LLVM index — highest priority
 
-All three DuckDB configurations in the stress run and the DuckDB structural analyzer run failed during LLVM full indexing. The traceback reaches `_flush_call_record_rows`; DuckDB rejects its temporary CSV with **“CSV Parser state machine reached an invalid state.”** The analyzer failure occurred after 513 seconds; the three stress failures occurred after approximately 518–535 seconds. The failed temporary CSV was not retained, so the offending row and exact encoding defect are not yet established. [Analyzer failure evidence](/home/marco/Personalia/Progetti/Software/Python/codira/.artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/stages/duckdb-structural/cpp-llvm-project/index-full/attempt-1/0.stderr)
+All three DuckDB configurations in the stress run and the DuckDB structural analyzer run failed during LLVM full indexing. The traceback reaches `_flush_call_record_rows`; DuckDB rejects its temporary CSV with **“CSV Parser state machine reached an invalid state.”** The analyzer failure occurred after 513 seconds; the three stress failures occurred after approximately 518–535 seconds. The failed temporary CSV was not retained, so the offending row and exact encoding defect are not yet established. Analyzer failure evidence (`.artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/stages/duckdb-structural/cpp-llvm-project/index-full/attempt-1/0.stderr`)
 
 **Fix plan:** Reproduce with a bounded LLVM input while retaining a safe diagnostic representation of the failing batch; isolate whether the writer, CSV dialect, field size or DuckDB reader causes the failure. Add a regression fixture for the actual offending data, repair the persistence boundary, and validate transactional rollback and successful reindexing. Then rerun the LLVM DuckDB slice before considering a full campaign. The early failed times **cannot** be compared with SQLite’s completed index time.
 
 ### 2. Large LLVM queries exceed practical limits
 
-Two SQLite LLVM `arch` stages hit the configured **300-second timeout**. Another `symlist` returned successfully after **432 seconds**, but its measurement was invalid because the query triggered automatic indexing. The latter is evidence of a measurement problem and unexpected work during a query, not a valid query latency. [Stress summary](/home/marco/Personalia/Progetti/Software/Python/codira/.artifacts/benchmarks/test-material/pending-index-stress-main-20261114-r1/runs/fresh-20261121-duckdb-stream-r1/summary.json)
+Two SQLite LLVM `arch` stages hit the configured **300-second timeout**. Another `symlist` returned successfully after **432 seconds**, but its measurement was invalid because the query triggered automatic indexing. The latter is evidence of a measurement problem and unexpected work during a query, not a valid query latency. Stress summary (`.artifacts/benchmarks/test-material/pending-index-stress-main-20261114-r1/runs/fresh-20261121-duckdb-stream-r1/summary.json`)
 
 **Fix plan:** Profile the timed-out architecture query against a stable, already-built LLVM index, separating database access, graph construction and serialization. For `symlist`, determine why the supposedly warm index required reindexing; make the benchmark explicitly verify freshness before timing and record reindexing separately. Add a large-index regression check and repeat the affected queries with equivalent coverage.
 
@@ -37,7 +37,7 @@ Other partial results arise from unsupported input families; for example, a Mark
 
 ### 4. Benchmark comparisons can mix different backend components
 
-The stress manifest’s FAISS profiles combine components in ways their short names do not fully convey: the `sqlite-onnx-faiss-flat` profile uses a **DuckDB vector store**, while `duckdb-onnx-faiss-hnsw` uses a **SQLite vector store**. They also differ in FAISS index type. Their total times therefore cannot isolate the structural backend. [Stress manifest](/home/marco/Personalia/Progetti/Software/Python/codira/.artifacts/benchmarks/test-material/pending-index-stress-main-20261114-r1/manifest.json)
+The stress manifest’s FAISS profiles combine components in ways their short names do not fully convey: the `sqlite-onnx-faiss-flat` profile uses a **DuckDB vector store**, while `duckdb-onnx-faiss-hnsw` uses a **SQLite vector store**. They also differ in FAISS index type. Their total times therefore cannot isolate the structural backend. Stress manifest (`.artifacts/benchmarks/test-material/pending-index-stress-main-20261114-r1/manifest.json`)
 
 **Fix plan:** Display structural backend, vector store, embedding engine and similarity index as separate dimensions in reports. For future comparisons, change one component at a time and verify equivalent input and coverage. Keep FAISS flat-versus-HNSW and vector-store analysis separate from the SQLite-versus-DuckDB structural comparison.
 
