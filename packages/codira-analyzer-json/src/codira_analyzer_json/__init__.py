@@ -455,7 +455,10 @@ def _load_json_document_with_format(
                 return payload, "jsonc"
         if allow_jsonl:
             try:
-                return _parse_jsonl_text(text, minimum_records=2), "jsonl"
+                # An explicit path scope can identify an empty fixture as an
+                # empty JSON Lines stream. Unscoped files retain the strict
+                # JSON/JSONC behavior above.
+                return _parse_jsonl_text(text, minimum_records=0), "jsonl"
             except ValueError:
                 pass
         if jsonc_error is not None:
@@ -1704,7 +1707,7 @@ class JsonAnalyzer:
     """
 
     name = "json"
-    version = "7"
+    version = "8"
     discovery_globs: tuple[str, ...] = ("*.json", "*.jsonc", "*.jsonl")
     default_coverage_roots: tuple[str, ...] = ("config", ".github", "scripts")
 

@@ -56,6 +56,7 @@ def test_json_package_builds_expected_analyzer() -> None:
 
     assert isinstance(analyzer, JsonAnalyzer)
     assert analyzer.name == "json"
+    assert analyzer.version == "8"
 
 
 def test_json_analyzer_applies_configuration_options(tmp_path: Path) -> None:
@@ -342,6 +343,31 @@ def test_jsonl_path_scope_accepts_records_in_a_json_file(tmp_path: Path) -> None
     source = tmp_path / "crates" / "vim" / "test_data" / "test_a.json"
     source.parent.mkdir(parents=True)
     source.write_text('{"Put":{"state":"line\\n1"}}\n{"Key":"a"}\n', encoding="utf-8")
+    analyzer = JsonAnalyzer()
+    analyzer.configure({"jsonl_paths": ["**/crates/vim/test_data/*.json"]})
+
+    result = analyzer.analyze_file(source, tmp_path)
+
+    assert analyzer.supports_path(source)
+    assert [item.name for item in result.declarations] == ["json", "jsonl"]
+
+
+def test_jsonl_path_scope_accepts_an_empty_fixture(tmp_path: Path) -> None:
+    """Recognize an empty JSON Lines fixture within an explicit path scope.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts an empty scoped stream receives JSON Lines facets.
+    """
+    source = tmp_path / "crates" / "vim" / "test_data" / "empty.json"
+    source.parent.mkdir(parents=True)
+    source.write_text("", encoding="utf-8")
     analyzer = JsonAnalyzer()
     analyzer.configure({"jsonl_paths": ["**/crates/vim/test_data/*.json"]})
 

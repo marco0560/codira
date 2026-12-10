@@ -370,3 +370,15 @@ choice for intentional limitations in the unchanged full corpus:
   10 skipped and 87% coverage. Its fresh index had no failed files and retained
   two C++ include-context issues. These results validate the implementation,
   not the outcome or semantic coverage of the unrun campaigns.
+- The 2026-12-10 paired/stress follow-up and bounded profiling are recorded in
+  [the follow-up report](stress-paired-reliability-followup-2026-12-10.md).
+  The earlier paired campaign completed execution with partial coverage; the
+  stress campaign was stopped by its memory scope after retaining 46 of 72
+  full-index results. Neither establishes complete semantic coverage or a
+  resolved full-LLVM memory failure. No new full campaign has been run.
+  The follow-up preflight passed. Its first repository gate found three
+  capability-schema failures (3,580 passed, 10 skipped); adding the optional
+  plugin fingerprint field to the schema fixed all 15 focused capability and
+  runtime-identity tests. The repeated full repository gate exited 0 with
+  3,583 passed and 10 skipped; its fresh index retained two C++ include-context
+  issues. These results validate the changes, not future campaign outcomes.

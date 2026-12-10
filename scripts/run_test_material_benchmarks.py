@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import tomlkit
 
-from codira.runtime_identity import runtime_identity
+from codira.runtime_identity import runtime_identity_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -552,6 +552,90 @@ def classify_mcp_outcome(
     }
 
 
+def inherit_mcp_coverage_policy(
+    result: dict[str, Any],
+    responses: list[dict[str, Any]],
+    expected_coverage: dict[str, Any],
+    policy: dict[str, Any] | None,
+    expected_generation: int | None,
+) -> None:
+    """Qualify MCP coverage only when all reported generations match.
+
+    Parameters
+    ----------
+    result : dict
+        Classified MCP stage; its raw partial status remains visible.
+    responses : list of dict
+        Tool responses from the selected member workspace.
+    expected_coverage : dict
+        Structural coverage qualified for that workspace.
+    policy : dict or None
+        Verified source-scope or expected-fixture policy.
+    expected_generation : int or None
+        Generation attested by a successful fresh audit, or ``None``.
+
+    Returns
+    -------
+    None
+        A policy receipt is attached only with matching generation coverage.
+    """
+    if (
+        result.get("status") != "partial"
+        or expected_generation is None
+        or not isinstance(policy, dict)
+        or policy.get("eligibility") != "eligible"
+    ):
+        return
+    keys = (
+        "usable",
+        "partial",
+        "complete",
+        "failed_file_count",
+        "failed_paths",
+        "indexed_file_count",
+        "attempted_file_count",
+    )
+    if not all(key in expected_coverage for key in keys):
+        return
+    matched = False
+    for response in responses:
+        if response.get("excluded"):
+            continue
+        payload = response.get("response")
+        if not isinstance(payload, dict):
+            return
+        tool_result = payload.get("result")
+        if isinstance(tool_result, dict) and tool_result.get("status") == "partial":
+            return
+        provenance = payload.get("provenance")
+        coverage = (
+            provenance.get("index_coverage") if isinstance(provenance, dict) else None
+        )
+        if not isinstance(coverage, dict) or not coverage:
+            return
+        if (
+            not isinstance(provenance, dict)
+            or provenance.get("generation") != expected_generation
+        ):
+            return
+        if not all(
+            key in coverage and coverage[key] == expected_coverage[key] for key in keys
+        ):
+            return
+        if "issue_count" in coverage and coverage[
+            "issue_count"
+        ] != expected_coverage.get("issue_count"):
+            return
+        matched = True
+    if matched:
+        result[supported_coverage_policy_key(policy)] = policy
+        result["comparison_group"] = (
+            "out_of_scope_policy"
+            if policy.get("classification") == "out_of_scope_only"
+            else "expected_invalid_fixture_policy"
+        )
+
+
 def mcp_error_details(responses: list[dict[str, Any]]) -> dict[str, str]:
     """Name actual tool errors without interpreting routine diagnostic prose.
 
@@ -711,7 +795,7 @@ def has_analysis_failures(indexed: dict[str, Any]) -> bool:
     bool
         Whether explicit indexing would retry a recorded source failure.
     """
-    fixture_status = indexed.get("expected_invalid_fixture_status")
+    fixture_status = supported_coverage_policy(indexed)
     if (
         isinstance(fixture_status, dict)
         and fixture_status.get("eligibility") == "eligible"
@@ -725,6 +809,71 @@ def has_analysis_failures(indexed: dict[str, Any]) -> bool:
         or indexed.get("analysis_failures")
         or indexed.get("failed_files")
     )
+
+
+def supported_coverage_policy(result: dict[str, Any]) -> dict[str, Any] | None:
+    """Return verified source-scope or expected-fixture eligibility evidence.
+
+    Parameters
+    ----------
+    result : dict
+        Retained index or measurement result.
+
+    Returns
+    -------
+    dict or None
+        Policy receipt, retaining its original classification.
+    """
+    for key in ("expected_invalid_fixture_status", "out_of_scope_coverage_status"):
+        value = result.get(key)
+        if isinstance(value, dict) and value.get("eligibility") == "eligible":
+            return value
+    return None
+
+
+def supported_coverage_policy_key(status: dict[str, Any]) -> str:
+    """Select the retained result field for one coverage-policy receipt.
+
+    Parameters
+    ----------
+    status : dict
+        Verified policy receipt.
+
+    Returns
+    -------
+    str
+        Stable field that distinguishes unsupported scope from fixtures.
+    """
+    return (
+        "out_of_scope_coverage_status"
+        if status.get("classification") == "out_of_scope_only"
+        else "expected_invalid_fixture_status"
+    )
+
+
+class RuntimeDriftError(RuntimeError):
+    """Signal a retained runtime integrity failure at a stage boundary.
+
+    Parameters
+    ----------
+    boundary : str
+        Boundary at which the mismatch was observed.
+    """
+
+    def __init__(self, boundary: str) -> None:
+        """Initialize an actionable runtime-drift diagnostic.
+
+        Parameters
+        ----------
+        boundary : str
+            Boundary at which the mismatch was observed.
+
+        Returns
+        -------
+        None
+            The exception carries the retained boundary diagnosis.
+        """
+        super().__init__(f"runtime changed {boundary} benchmark stage")
 
 
 def audit_clang_frontend_database(
@@ -1348,7 +1497,54 @@ def tracked_source_scope_record(repo: dict[str, Any]) -> dict[str, Any]:
     }
     if repo["label"] == "rust-zed":
         record["jsonl_scope"] = zed_jsonl_scope_record(root, head)
+    elif repo["label"] == "cpp-llvm-project":
+        record["jsonl_scope"] = llvm_jsonl_scope_record(root, head)
     return record
+
+
+def llvm_jsonl_scope_record(root: Path, revision: str) -> dict[str, str]:
+    """Pin the LLVM line-oriented reader and its valid JSON Lines fixture.
+
+    Parameters
+    ----------
+    root : pathlib.Path
+        Pinned LLVM checkout.
+    revision : str
+        Manifest-pinned Git revision.
+
+    Returns
+    -------
+    dict of str to str
+        Exact fixture rule and source evidence digests.
+    """
+    evidence_path = "llvm/utils/llvm-original-di-preservation.py"
+    sample_path = "llvm/test/tools/llvm-original-di-preservation/Inputs/origin.json"
+    pattern = "**/" + sample_path
+    evidence = root / evidence_path
+    sample = root / sample_path
+    text = evidence.read_text(encoding="utf-8")
+    if "for json_object_line in json_objects_file" not in text or (
+        "loads(json_object_line)" not in text
+    ):
+        reject("pinned LLVM JSON Lines evidence no longer matches the reviewed reader")
+    if not sample.match(pattern) or not sample.is_file():
+        reject("pinned LLVM JSON Lines sample does not match its configured path rule")
+    lines = sample.read_text(encoding="utf-8").splitlines()
+    if len(lines) < 2:
+        reject("pinned LLVM JSON Lines sample no longer has multiple records")
+    try:
+        for line in lines:
+            json.loads(line)
+    except ValueError as exc:
+        reject(f"pinned LLVM JSON Lines sample contains an invalid record: {exc}")
+    return {
+        "revision": revision,
+        "pattern": pattern,
+        "evidence_path": evidence_path,
+        "evidence_sha256": digest(evidence),
+        "sample_path": sample_path,
+        "sample_sha256": digest(sample),
+    }
 
 
 def zed_jsonl_scope_record(root: Path, revision: str) -> dict[str, str]:
@@ -1835,6 +2031,70 @@ def match_expected_coverage_diagnostics(
     return matched
 
 
+def coverage_issue_digest(issues: list[Any], repository_root: Path) -> str | None:
+    """Fingerprint the exact paths and reasons in a retained coverage audit.
+
+    Parameters
+    ----------
+    issues : list
+        Index or coverage-audit issue records.
+    repository_root : pathlib.Path
+        Pinned source root used to normalize paths.
+
+    Returns
+    -------
+    str or None
+        Stable digest including duplicates, or ``None`` for invalid records.
+    """
+    normalized = []
+    for row in issues:
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+            return None
+        relative = logical_repository_path(row["path"], repository_root)
+        reason = row.get("reason")
+        if relative is None or not isinstance(reason, str):
+            return None
+        normalized.append(
+            (relative, normalized_fixture_diagnostic(reason, repository_root))
+        )
+    return hashlib.sha256(
+        json.dumps(sorted(normalized), separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def expected_fixture_audit_digest(
+    issues: list[Any], failures: list[dict[str, str]], repository_root: Path
+) -> str | None:
+    """Include exact failed-source rows that a later coverage audit reports.
+
+    Parameters
+    ----------
+    issues : list
+        Full-index coverage issues.
+    failures : list of dict
+        Exact source-verified expected failures, including their raw reasons.
+    repository_root : pathlib.Path
+        Pinned root for reconstructing audit paths.
+
+    Returns
+    -------
+    str or None
+        Digest of the expected complete audit, or ``None`` for invalid rows.
+    """
+    rows = list(issues)
+    for failure in failures:
+        path = str(repository_root.resolve() / failure["path"])
+        reason = "analysis failed: " + failure["reason"]
+        if not any(
+            isinstance(row, dict)
+            and row.get("path") == path
+            and row.get("reason") == reason
+            for row in rows
+        ):
+            rows.append({"path": path, "reason": reason})
+    return coverage_issue_digest(rows, repository_root)
+
+
 def collect_active_analyzer_inventory(
     repository_root: Path,
     config: Path,
@@ -1965,6 +2225,8 @@ def analyzer_inventory_matches_manifest(
     config_digests = (
         context.get("plan_config_sha256") if isinstance(context, dict) else None
     )
+    if not isinstance(config_digests, dict):
+        config_digests = repo.get("repository_scope_config_sha256")
     profile = inventory.get("profile")
     return (
         inventory.get("revision") == repo.get("revision")
@@ -1972,6 +2234,84 @@ def analyzer_inventory_matches_manifest(
         and isinstance(profile, str)
         and inventory.get("config_sha256") == config_digests.get(profile)
     )
+
+
+def accept_out_of_scope_index(
+    sample: dict[str, Any],
+    repo: dict[str, Any],
+    repository_root: Path,
+    analyzer_inventory: dict[str, Any] | None,
+) -> None:
+    """Recognize only verified unsupported files outside active analyzer scope.
+
+    Parameters
+    ----------
+    sample : dict
+        Index result with a retained raw response and partial coverage.
+    repo : dict
+        Prepared repository record with pinned revision and config digests.
+    repository_root : pathlib.Path
+        Corpus root used to validate each reported path.
+    analyzer_inventory : dict or None
+        Active analyzer capabilities collected under the prepared config.
+
+    Returns
+    -------
+    None
+        An eligible receipt is attached only when all incomplete coverage is
+        explained by nonmatching unsupported paths and no source failed.
+    """
+    if sample.get("status") != "partial" or sample.get("analysis_failures"):
+        return
+    coverage = sample.get("index_coverage")
+    if not isinstance(coverage, dict) or not analyzer_inventory_matches_manifest(
+        analyzer_inventory, repo
+    ):
+        return
+    if (
+        coverage.get("usable") is not True
+        or coverage.get("partial") is not False
+        or coverage.get("failed_file_count") != 0
+        or coverage.get("failed_paths") != []
+        or not isinstance(coverage.get("attempted_file_count"), int)
+        or coverage.get("attempted_file_count") != coverage.get("indexed_file_count")
+    ):
+        return
+    stdout = sample.get("stdout")
+    if not isinstance(stdout, str):
+        return
+    try:
+        payload = json.loads(Path(stdout).read_text())
+    except (OSError, ValueError):
+        return
+    issues = payload.get("coverage_issues") if isinstance(payload, dict) else None
+    if (
+        not isinstance(issues, list)
+        or not issues
+        or coverage.get("issue_count") != len(issues)
+        or any(
+            not isinstance(row, dict)
+            or row.get("reason")
+            != "no registered analyzer accepts this file type/content combination"
+            for row in issues
+        )
+        or analyzer_inventory is None
+        or not isinstance(analyzer_inventory.get("analyzers"), list)
+        or match_expected_coverage_diagnostics(
+            issues, analyzer_inventory["analyzers"], {}, repository_root
+        )
+        != []
+    ):
+        return
+    sample["out_of_scope_coverage_status"] = {
+        "classification": "out_of_scope_only",
+        "eligibility": "eligible",
+        "out_of_scope_issue_count": len(issues),
+        "coverage_issue_sha256": coverage_issue_digest(issues, repository_root),
+        "analyzer_inventory_sha256": analyzer_inventory.get("sha256"),
+        "config_sha256": analyzer_inventory.get("config_sha256"),
+        "matched_failures": [],
+    }
 
 
 def accept_expected_invalid_index(
@@ -2065,6 +2405,9 @@ def accept_expected_invalid_index(
     sample["expected_invalid_fixture_status"] = {
         "matched_failures": matched_failures,
         "matched_diagnostics": matched_diagnostics,
+        "coverage_issue_sha256": expected_fixture_audit_digest(
+            issues, matched_failures, repository_root
+        ),
         "eligibility": "eligible" if matched_diagnostics is not None else "ineligible",
         "ineligibility_reason": None
         if matched_diagnostics is not None
@@ -2170,8 +2513,85 @@ def annotate_expected_fixture_sample(
     repository_root = Path(repo["path"])
     if argv[1:2] == ["index"] and "--full" in argv:
         accept_expected_invalid_index(sample, repo, repository_root, analyzer_inventory)
+        if supported_coverage_policy(sample) is None:
+            accept_out_of_scope_index(sample, repo, repository_root, analyzer_inventory)
+    elif argv[1:2] == ["index"] and "--embeddings-only" not in argv:
+        accept_out_of_scope_index(sample, repo, repository_root, analyzer_inventory)
     elif argv[1:2] == ["cov"]:
         annotate_expected_cov_diagnostics(sample, repo, repository_root)
+
+
+def qualify_coverage_command(
+    sample: dict[str, Any],
+    repo: dict[str, Any],
+    repository_root: Path,
+    analyzer_inventory: dict[str, Any] | None,
+    prior_policy: dict[str, Any] | None,
+) -> None:
+    """Verify a coverage audit before inheriting a prior source-scope policy.
+
+    Parameters
+    ----------
+    sample : dict
+        Coverage command result with retained response.
+    repo : dict
+        Pinned repository and fixture declarations.
+    repository_root : pathlib.Path
+        Source root for path and diagnostic verification.
+    analyzer_inventory : dict or None
+        Active analyzer capabilities under the pinned configuration.
+    prior_policy : dict or None
+        Eligible full-index policy for this workspace.
+
+    Returns
+    -------
+    None
+        The prior policy is attached only if every audit issue is verified.
+    """
+    if (
+        sample.get("status") not in PARTIAL_STATUSES
+        or not isinstance(prior_policy, dict)
+        or prior_policy.get("eligibility") != "eligible"
+        or not analyzer_inventory_matches_manifest(analyzer_inventory, repo)
+        or analyzer_inventory is None
+        or not isinstance(analyzer_inventory.get("analyzers"), list)
+    ):
+        return
+    stdout = sample.get("stdout")
+    if not isinstance(stdout, str):
+        return
+    try:
+        payload = json.loads(Path(stdout).read_text())
+    except (OSError, ValueError):
+        return
+    issues = payload.get("results") if isinstance(payload, dict) else None
+    coverage = sample.get("index_coverage")
+    if (
+        not isinstance(issues, list)
+        or not issues
+        or not isinstance(coverage, dict)
+        or coverage.get("issue_count") != len(issues)
+        or not isinstance(prior_policy.get("coverage_issue_sha256"), str)
+        or coverage_issue_digest(issues, repository_root)
+        != prior_policy["coverage_issue_sha256"]
+    ):
+        return
+    fixtures = expected_invalid_fixtures(repo)
+    failures = prior_policy.get("matched_failures", [])
+    if not isinstance(failures, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("path"), str)
+        for item in failures
+    ):
+        return
+    matched = match_expected_coverage_diagnostics(
+        issues,
+        analyzer_inventory["analyzers"],
+        fixtures,
+        repository_root,
+        {item["path"] for item in failures},
+    )
+    if matched is not None:
+        sample[supported_coverage_policy_key(prior_policy)] = prior_policy
 
 
 def memory_summary(results: list[dict[str, Any]]) -> dict[str, object]:
@@ -2740,6 +3160,9 @@ class Campaign:
         self.member_coverage: dict[str, dict[str, Any]] = {}
         self.member_expected_invalid_fixture_status: dict[str, dict[str, Any]] = {}
         self.member_analyzer_inventory: dict[str, dict[str, Any]] = {}
+        self.member_repositories: dict[str, dict[str, Any]] = {}
+        self.member_states: dict[str, Path] = {}
+        self.expected_runtime: dict[str, object] | None = None
         self.embedding_ready: dict[str, bool] = {}
         self.requires_embeddings: dict[str, bool] = {}
 
@@ -2860,6 +3283,31 @@ class Campaign:
         ):
             return
         coverage = sample.get("index_coverage", {})
+        if "--embeddings-only" in argv:
+            previous = self.member_coverage.get(workspace, {})
+            keys = (
+                "usable",
+                "partial",
+                "complete",
+                "failed_file_count",
+                "failed_paths",
+                "indexed_file_count",
+                "attempted_file_count",
+            )
+            if (
+                isinstance(coverage, dict)
+                and all(key in coverage and key in previous for key in keys)
+                and all(coverage[key] == previous[key] for key in keys)
+                and (
+                    "issue_count" not in coverage
+                    or coverage["issue_count"] == previous.get("issue_count")
+                )
+                and self.probe_member_coverage_policy(workspace, sample, prior)
+            ):
+                sample[supported_coverage_policy_key(prior)] = prior
+            return
+        if prior.get("classification") == "out_of_scope_only":
+            return
         if not isinstance(coverage, dict) or coverage.get("issue_count") != 0:
             return
         expected_paths = {item["path"] for item in prior.get("matched_failures", [])}
@@ -2867,7 +3315,7 @@ class Campaign:
         if observed_paths <= expected_paths and coverage.get(
             "failed_file_count", 0
         ) in {0, len(expected_paths)}:
-            sample["expected_invalid_fixture_status"] = prior
+            sample[supported_coverage_policy_key(prior)] = prior
 
     def analyzer_inventory_for_command(self, argv: list[str]) -> dict[str, Any] | None:
         """Select member analyzer evidence for its full-index command.
@@ -2882,10 +3330,118 @@ class Campaign:
         dict or None
             The active inventory for that workspace, if this is its full index.
         """
-        if argv[1:2] != ["index"] or "--full" not in argv or "--workspace" not in argv:
+        if "--workspace" not in argv:
             return None
         workspace = argv[argv.index("--workspace") + 1]
         return self.member_analyzer_inventory.get(workspace)
+
+    def probe_member_coverage_policy(
+        self, workspace: str, sample: dict[str, Any], policy: dict[str, Any]
+    ) -> bool:
+        """Retain a fresh scope audit before inheriting a coverage policy.
+
+        Parameters
+        ----------
+        workspace : str
+            Registered workspace to audit.
+        sample : dict
+            Stage sample carrying the owned stdout path.
+        policy : dict
+            Original qualified coverage policy.
+
+        Returns
+        -------
+        bool
+            Whether the fresh audit has the exact previously verified issues.
+        """
+        repo = self.member_repositories.get(workspace)
+        inventory = self.member_analyzer_inventory.get(workspace)
+        stdout_path = sample.get("stdout")
+        if (
+            repo is None
+            or inventory is None
+            or not isinstance(inventory.get("profile"), str)
+            or not isinstance(stdout_path, str)
+        ):
+            return False
+        generation_before = self.member_generation(workspace)
+        if (
+            generation_before is None
+            or sample.get("coverage_policy_generation_before", generation_before)
+            != generation_before
+        ):
+            return False
+        directory = Path(stdout_path).parent
+        prefix = Path(stdout_path).stem + ".coverage-policy-audit"
+        stdout = directory / (prefix + ".stdout")
+        stderr = directory / (prefix + ".stderr")
+        argv = [self.codira, "cov", "--workspace", workspace, "--json"]
+        environment = self.environment_for_stage(
+            inventory["profile"] + "/coverage-policy-audit"
+        )
+        environment.pop("CODIRA_EMBEDDING_PROFILE_DIR", None)
+        try:
+            with stdout.open("w") as out, stderr.open("w") as err:
+                process = subprocess.run(
+                    argv,
+                    env=environment,
+                    stdout=out,
+                    stderr=err,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                )
+            output = stdout.read_text()
+            audit = classify_sample(
+                argv, output, stderr.read_text(), process.returncode
+            )
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return False
+        audit["stdout"] = str(stdout)
+        qualify_coverage_command(audit, repo, Path(repo["path"]), inventory, policy)
+        generation_after = self.member_generation(workspace)
+        verified = (
+            generation_before == generation_after
+            and supported_coverage_policy(audit) is not None
+        )
+        sample["coverage_policy_audit"] = {
+            "stdout": str(stdout),
+            "stderr": str(stderr),
+            "exit_code": process.returncode,
+            "verified": verified,
+            "generation": generation_after,
+        }
+        return verified
+
+    def member_generation(self, workspace: str) -> int | None:
+        """Read the current ready structural generation for one workspace.
+
+        Parameters
+        ----------
+        workspace : str
+            Registered workspace with an isolated state directory.
+
+        Returns
+        -------
+        int or None
+            Ready generation number, or ``None`` if it cannot be verified.
+        """
+        state = self.member_states.get(workspace)
+        if state is None:
+            return None
+        try:
+            payload = json.loads(
+                (state / ".codira" / "index-generation.json").read_text()
+            )
+        except (OSError, ValueError):
+            return None
+        if (
+            not isinstance(payload, dict)
+            or payload.get("state") != "ready"
+            or not isinstance(payload.get("generation"), int)
+        ):
+            return None
+        return int(payload["generation"])
 
     def remember_expected_fixture_status(
         self, argv: list[str], result: dict[str, Any]
@@ -2907,13 +3463,111 @@ class Campaign:
         if "--workspace" not in argv:
             return
         position = argv.index("--workspace") + 1
-        fixture_status = result.get("expected_invalid_fixture_status")
+        fixture_status = supported_coverage_policy(result)
         if (
             position < len(argv)
             and isinstance(fixture_status, dict)
             and fixture_status.get("eligibility") == "eligible"
         ):
             self.member_expected_invalid_fixture_status[argv[position]] = fixture_status
+
+    def require_runtime_integrity(self, boundary: str) -> None:
+        """Stop the campaign if its installed runtime has changed.
+
+        Parameters
+        ----------
+        boundary : str
+            Stage boundary named in the resulting diagnostic.
+
+        Returns
+        -------
+        None
+            Execution continues only when the runtime identity is unchanged.
+
+        Raises
+        ------
+        RuntimeDriftError
+            If the fresh runtime snapshot differs or is unavailable.
+        """
+        if self.expected_runtime is not None and stop_on_runtime_drift(
+            self, self.root, self.expected_runtime
+        ):
+            raise RuntimeDriftError(boundary)
+
+    def annotate_command_sample(
+        self,
+        sample: dict[str, Any],
+        key: str,
+        argv: list[str],
+        generation_before: int | None,
+    ) -> None:
+        """Apply independently verified source policy to one command sample.
+
+        Parameters
+        ----------
+        sample : dict
+            Classified stage result and retained output path.
+        key : str
+            Profile, repository and stage identity.
+        argv : list of str
+            Exact command arguments.
+        generation_before : int or None
+            Structural generation captured before an embedding or coverage command.
+
+        Returns
+        -------
+        None
+            Eligibility annotations are attached only with matching evidence.
+        """
+        if "--embeddings-only" in argv:
+            sample["coverage_policy_generation_before"] = generation_before
+        inventory = self.analyzer_inventory_for_command(argv)
+        annotate_expected_fixture_sample(sample, self.spec, key, argv, inventory)
+        parts = key.split("/", 2)
+        if argv[1:2] != ["cov"] or len(parts) != 3 or "--workspace" not in argv:
+            return
+        position = argv.index("--workspace") + 1
+        repo = next(
+            (
+                entry
+                for entry in self.spec["repositories"]
+                if entry["label"] == parts[1]
+            ),
+            None,
+        )
+        if (
+            repo is not None
+            and position < len(argv)
+            and generation_before is not None
+            and self.member_generation(argv[position]) == generation_before
+        ):
+            qualify_coverage_command(
+                sample,
+                repo,
+                Path(repo["path"]),
+                inventory,
+                self.member_expected_invalid_fixture_status.get(argv[position]),
+            )
+
+    def policy_generation_before_command(self, argv: list[str]) -> int | None:
+        """Capture the generation before an embedding or coverage command.
+
+        Parameters
+        ----------
+        argv : list of str
+            Exact command arguments.
+
+        Returns
+        -------
+        int or None
+            Ready workspace generation, when applicable and available.
+        """
+        if (
+            "--embeddings-only" not in argv and argv[1:2] != ["cov"]
+        ) or "--workspace" not in argv:
+            return None
+        position = argv.index("--workspace") + 1
+        return self.member_generation(argv[position]) if position < len(argv) else None
 
     def command(self, key: str, argv: list[str], *, repeats: int = 1) -> dict[str, Any]:
         """Run a stage, preserving failures, timings and output per attempt.
@@ -2939,6 +3593,7 @@ class Campaign:
         OSError
             If the process cannot be started or its evidence cannot be written.
         """
+        self.require_runtime_integrity("before")
         destination = self.root / "stages" / key
         record = destination / "result.json"
         if record.exists():
@@ -2957,6 +3612,7 @@ class Campaign:
         for number in range(repeats):
             start = time.perf_counter()
             oom_before = cgroup_oom_kills()
+            generation_before = self.policy_generation_before_command(argv)
             with (
                 (attempts / f"{number}.stdout").open("w") as out,
                 (attempts / f"{number}.stderr").open("w") as err,
@@ -3027,13 +3683,7 @@ class Campaign:
                     ),
                 }
             )
-            annotate_expected_fixture_sample(
-                samples[-1],
-                self.spec,
-                key,
-                argv,
-                self.analyzer_inventory_for_command(argv),
-            )
+            self.annotate_command_sample(samples[-1], key, argv, generation_before)
             self.inherit_expected_fixture_status(samples[-1], argv)
             record_cgroup_oom_evidence(
                 samples[-1], oom_before, cgroup_oom_kills(), process.returncode
@@ -3091,6 +3741,7 @@ class Campaign:
                         "expected_invalid_failures",
                         "expected_invalid_diagnostics",
                         "expected_invalid_fixture_status",
+                        "out_of_scope_coverage_status",
                     )
                     if key in samples[-1]
                 }
@@ -3108,6 +3759,7 @@ class Campaign:
                 )
         self.results.append(result)
         self.progress.report(key, result["status"], result=result)
+        self.require_runtime_integrity("during")
         if interrupted:
             raise KeyboardInterrupt
         return result
@@ -3214,12 +3866,34 @@ class Campaign:
             isinstance(expected_invalid_status, dict)
             and expected_invalid_status.get("eligibility") == "eligible"
         )
+        if (
+            result.get("argv", [None, None])[1:2] == ["cov"]
+            and result.get("status") in PARTIAL_STATUSES
+            and (
+                not result.get("samples")
+                or any(
+                    supported_coverage_policy(sample) is None
+                    for sample in result.get("samples", [])
+                )
+            )
+        ):
+            expected_invalid_eligible = False
         partial = coverage_is_partial(coverage) and not expected_invalid_eligible
         unusable = coverage.get("usable") is False or result.get("usable") is False
-        if expected_invalid_eligible and not unusable:
+        if (
+            expected_invalid_eligible
+            and expected_invalid_status is not None
+            and not unusable
+        ):
+            policy_key = supported_coverage_policy_key(expected_invalid_status)
+            comparison_group = (
+                "out_of_scope_policy"
+                if policy_key == "out_of_scope_coverage_status"
+                else "expected_invalid_fixture_policy"
+            )
             result["index_coverage"] = coverage
-            result["expected_invalid_fixture_status"] = expected_invalid_status
-            result["comparison_group"] = "expected_invalid_fixture_policy"
+            result[policy_key] = expected_invalid_status
+            result["comparison_group"] = comparison_group
             result["timing_valid"] = result["status"] in QUERYABLE_STATUSES
             result["partial_timing_valid"] = False
             if result["status"] in PARTIAL_STATUSES:
@@ -3228,8 +3902,8 @@ class Campaign:
                 )
             for sample in result.get("samples", []):
                 sample["index_coverage"] = coverage
-                sample["expected_invalid_fixture_status"] = expected_invalid_status
-                sample["comparison_group"] = "expected_invalid_fixture_policy"
+                sample[policy_key] = expected_invalid_status
+                sample["comparison_group"] = comparison_group
                 sample["partial_timing_valid"] = False
                 if sample["status"] in PARTIAL_STATUSES:
                     sample["status"] = (
@@ -3384,7 +4058,11 @@ class Campaign:
         """
         if not self.prepare_workspace(prefix, name, repo["path"], state, config):
             return False
-        if repo.get("expected_invalid_files"):
+        self.member_repositories[name] = repo
+        self.member_states[name] = state
+        if repo.get("expected_invalid_files") or repo.get(
+            "repository_scope_config_sha256"
+        ):
             self.collect_member_analyzer_inventory(name, prefix, repo, config)
         return True
 
@@ -3815,6 +4493,51 @@ class Campaign:
 
         return indexed
 
+    def annotate_mcp_scope(
+        self,
+        result: dict[str, Any],
+        workspace: str | None,
+        generation: int | None,
+        attempts: Path,
+    ) -> None:
+        """Qualify an MCP result using a fresh generation-bound coverage audit.
+
+        Parameters
+        ----------
+        result : dict
+            Classified MCP stage containing its tool responses.
+        workspace : str or None
+            Member workspace, or ``None`` for a family operation.
+        generation : int or None
+            Structural generation recorded before the MCP operation.
+        attempts : pathlib.Path
+            Stage-owned attempt directory for audit receipts.
+
+        Returns
+        -------
+        None
+            Verified source-scope evidence is attached when available.
+        """
+        audit_sample: dict[str, Any] = {
+            "stdout": str(attempts / "mcp.stdout"),
+            "coverage_policy_generation_before": generation,
+        }
+        policy = self.member_expected_invalid_fixture_status.get(workspace or "")
+        verified = bool(
+            workspace
+            and policy
+            and self.probe_member_coverage_policy(workspace, audit_sample, policy)
+        )
+        if "coverage_policy_audit" in audit_sample:
+            result["coverage_policy_audit"] = audit_sample["coverage_policy_audit"]
+        inherit_mcp_coverage_policy(
+            result,
+            result["responses"],
+            self.member_coverage.get(workspace or "", {}),
+            policy,
+            generation if verified else None,
+        )
+
     async def mcp(self, key: str, args: list[str], query: str) -> dict[str, Any]:
         """Exercise advertised tools through an actual stdio MCP client.
 
@@ -3857,6 +4580,7 @@ class Campaign:
         active_tool: str | None = None
         symbol = None
         workspace = args[1] if "--workspace" in args else None
+        generation_before = self.member_generation(workspace) if workspace else None
         coverage = self.member_coverage.get(workspace or "", {})
         semantic_ready = self.embedding_ready.get(workspace or "", False)
         start = time.perf_counter()
@@ -3982,6 +4706,7 @@ class Campaign:
                 "transport": "real_stdio",
                 "responses": responses,
             }
+            self.annotate_mcp_scope(result, workspace, generation_before, attempts)
             if symbol and "identity" in symbol:
                 if "--family" in args:
                     self.command(
@@ -4563,6 +5288,63 @@ def post_run_integrity_result(spec: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def runtime_integrity_result(expected: dict[str, object]) -> dict[str, Any] | None:
+    """Detect retained runtime changes using an uncached installed snapshot.
+
+    Parameters
+    ----------
+    expected : dict[str, object]
+        Runtime identity recorded before the campaign began.
+
+    Returns
+    -------
+    dict or None
+        Failed integrity result on drift or if the snapshot cannot be read.
+    """
+    try:
+        current = runtime_identity_snapshot()
+    except (OSError, RuntimeError, ValueError) as error:
+        reason = f"runtime identity unavailable: {type(error).__name__}: {error}"
+    else:
+        if current == expected:
+            return None
+        changed = sorted(
+            key
+            for key in set(expected) | set(current)
+            if expected.get(key) != current.get(key)
+        )
+        reason = "runtime identity changed: " + ", ".join(changed)
+    return {"key": "runtime-integrity/check", "status": "failed", "reason": reason}
+
+
+def stop_on_runtime_drift(
+    campaign: Campaign, root: Path, expected: dict[str, object]
+) -> bool:
+    """Retain a failed checkpoint and stop further work on runtime drift.
+
+    Parameters
+    ----------
+    campaign : Campaign
+        Active campaign with retained stage results.
+    root : pathlib.Path
+        Durable campaign root.
+    expected : dict[str, object]
+        Original runtime identity.
+
+    Returns
+    -------
+    bool
+        Whether integrity failed and the caller must stop the campaign.
+    """
+    result = runtime_integrity_result(expected)
+    if result is None:
+        return False
+    campaign.results.append(result)
+    write(root / "stages" / result["key"] / "result.json", result)
+    write(root / "summary.json", {"results": campaign.results, "complete": False})
+    return True
+
+
 def execute_extension(operation: Callable[[], object]) -> None:
     """Invoke one selected extension after validating that it is callable.
 
@@ -4714,6 +5496,35 @@ def select_preparation_profiles(
         }
 
 
+def update_prepared_limitations(spec: dict[str, Any]) -> None:
+    """Correct the superseded JSON limitation in a newly prepared plan.
+
+    Parameters
+    ----------
+    spec : dict
+        Fresh manifest copy; source plans and prior runs remain unchanged.
+
+    Returns
+    -------
+    None
+        Only the exact obsolete limitation is replaced.
+    """
+    limitations = spec.get("limitations")
+    if not isinstance(limitations, list):
+        return
+    obsolete = (
+        "CLDR generic JSON is a large negative corpus: the JSON analyzer "
+        "only claims schema/package/release families."
+    )
+    spec["limitations"] = [
+        "CLDR generic JSON is a large corpus; coverage follows the active "
+        "JSON analyzer and configured scope."
+        if item == obsolete
+        else item
+        for item in limitations
+    ]
+
+
 def prepare_recovery(
     manifest: Path,
     original_run: Path | None,
@@ -4769,6 +5580,7 @@ def prepare_recovery(
     if destination.exists():
         reject("recovery directory exists; choose a fresh identity")
     spec = json.loads(manifest.read_text())
+    update_prepared_limitations(spec)
     if selected_profiles:
         if original_run is not None:
             reject("profile selection requires a fresh plan, not a recovery")
@@ -4904,12 +5716,7 @@ def campaign_exit_status(results: list[dict[str, Any]]) -> int:
     return (
         2
         if any(
-            r["status"] in PARTIAL_STATUSES
-            and not (
-                isinstance(r.get("expected_invalid_fixture_status"), dict)
-                and r["expected_invalid_fixture_status"].get("eligibility")
-                == "eligible"
-            )
+            r["status"] in PARTIAL_STATUSES and supported_coverage_policy(r) is None
             for r in results
         )
         else 0
@@ -5221,10 +6028,11 @@ def main() -> int:
         effective_memory_limits, args.memory_limit_mib, args.swap_limit_mib
     )
     root = resolve_run_root(spec, args.run_id, args.resume)
+    expected_runtime = runtime_identity_snapshot()
     identity = {
         "manifest_sha256": digest(args.manifest),
         "launcher_sha256": digest(Path(__file__)),
-        "runtime": runtime_identity(),
+        "runtime": expected_runtime,
         "version_provenance": version_provenance(),
         "measurement_capabilities": measurement_capabilities(),
         "memory_guard_mib": {
@@ -5282,6 +6090,7 @@ def main() -> int:
         args.architecture_timeout_seconds,
         args.svg_timeout_seconds,
     )
+    campaign.expected_runtime = expected_runtime
     verify_revisions(spec)
     identity["model_assets"] = embedding_admission(
         campaign, args.model_readiness_timeout_seconds
@@ -5289,11 +6098,13 @@ def main() -> int:
     guard_resume_identity(receipt, identity)
     write(receipt, identity)
     write(root / "manifest.json", spec)
+    campaign.require_runtime_integrity("between")
     campaign.command("capabilities", [campaign.codira, "caps", "--json"])
     campaign.command("plugins", [campaign.codira, "plugins", "--json"])
     all_members = []
     for profile in spec["profiles"]:
         for repo in spec["repositories"]:
+            campaign.require_runtime_integrity("between")
             try:
                 member = campaign.repository(repo, profile)
                 if member:
@@ -5323,6 +6134,7 @@ def main() -> int:
             write(
                 root / "summary.json", {"results": campaign.results, "complete": False}
             )
+            campaign.require_runtime_integrity("between")
     if spec["extended"]:
         primary = [
             m for m in all_members if m["profile"]["id"] == spec["profiles"][0]["id"]
@@ -5335,6 +6147,7 @@ def main() -> int:
             ("family", lambda: campaign.family(primary)),
             ("daemons", lambda: campaign.daemons(daemon) if daemon else None),
         ]:
+            campaign.require_runtime_integrity("between")
             try:
                 if key == "daemons" and daemon is None:
                     missing_daemon_prerequisite(spec, root)
@@ -5348,6 +6161,7 @@ def main() -> int:
             write(
                 root / "summary.json", {"results": campaign.results, "complete": False}
             )
+            campaign.require_runtime_integrity("between")
         campaign.command(
             "calibration",
             [
@@ -5373,6 +6187,7 @@ def main() -> int:
                 str(root / "installer-plans"),
             ],
         )
+    campaign.require_runtime_integrity("between")
     integrity_result = post_run_integrity_result(spec)
     if integrity_result is not None:
         campaign.results.append(integrity_result)
@@ -5412,6 +6227,7 @@ def main() -> int:
                     "complete_index",
                     "partial_coverage",
                     "expected_invalid_fixture_policy",
+                    "out_of_scope_policy",
                 )
             },
             "failed_stages": failures,
@@ -5430,11 +6246,7 @@ def main() -> int:
             and not any(
                 r["status"] == "excluded"
                 or r["status"] in PARTIAL_STATUSES
-                and not (
-                    isinstance(r.get("expected_invalid_fixture_status"), dict)
-                    and r["expected_invalid_fixture_status"].get("eligibility")
-                    == "eligible"
-                )
+                and supported_coverage_policy(r) is None
                 for r in campaign.results
             ),
             "memory_measurement": memory_summary(campaign.results),

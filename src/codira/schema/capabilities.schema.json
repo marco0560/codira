@@ -26,7 +26,8 @@
         "version": {"type": "string"},
         "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "packages": {"type": "object", "additionalProperties": {"type": "string"}},
-        "analyzer_sources": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+        "analyzer_sources": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+        "plugin_sources": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
       },
       "additionalProperties": false
     },

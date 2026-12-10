@@ -262,6 +262,22 @@ admission; run `uv sync --offline` in the selected checkout and choose a fresh
 identity. Preserved source/configuration digests still determine identity and
 resume compatibility; a version label alone does not establish runtime parity.
 
+Runtime identity also binds the installed first-party package code and resources,
+including structural and vector backends and importable helper packages. The
+launcher takes fresh snapshots at command and orchestration boundaries; detected
+drift writes a failed `runtime-integrity/check` receipt and stops further work.
+It cannot detect a change that is completely reversed between snapshots. A
+changed runtime requires a fresh run identity; do not copy old stage checkpoints
+into a new one.
+
+Expected-invalid fixtures and verified files outside the active analyzer scope
+use separate policy receipts. Their raw coverage issues remain retained; the
+supported-source outcome is qualified only against pinned analyzer capabilities,
+exact diagnostics, and unchanged structural generations. A fresh `cov` probe
+is retained beside affected embedding or MCP attempts when needed to revalidate
+the policy. Unknown or changed diagnostics stay partial and nonzero. The raw
+repository-wide `coverage_complete` flag is not promoted by these policies.
+
 
 ### Native acceleration and retained MCP diagnostics
 

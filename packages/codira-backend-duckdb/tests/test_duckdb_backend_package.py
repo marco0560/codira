@@ -55,6 +55,7 @@ from codira_backend_duckdb import (
     _duckdb_schema_ddl,
     build_backend,
 )
+from codira_backend_duckdb import duckdb_graph_rebuild as duckdb_graph_rebuild_module
 from codira_backend_duckdb.duckdb_support import DocumentationArtifactRow
 from codira_backend_duckdb.duckdb_artifact_persistence import (
     DuckDBStructuralRowBuffers,
@@ -1973,6 +1974,265 @@ def test_duckdb_relationship_persistence_sorts_nullable_values_and_deduplicates(
             "SELECT external_target_kind FROM callable_ref_records "
             "ORDER BY external_target_kind IS NOT NULL"
         ).fetchall() == [(None,), ("",)]
+    finally:
+        connection.close()
+
+
+def test_duckdb_graph_rebuild_batches_preserve_duplicate_semantics(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Keep call and callable-reference deduplication across batch pages.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Fixture used to force small graph-record pages.
+    tmp_path : pathlib.Path
+        Temporary repository root used for the DuckDB database.
+
+    Returns
+    -------
+    None
+        Small and large pages produce identical distinct rows, and a late
+        rebuild error leaves the previously committed graph tables intact.
+    """
+    duckdb = pytest.importorskip("duckdb")
+    db_path = _duckdb_db_path(tmp_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = duckdb.connect(str(db_path))
+    try:
+        for statement in _duckdb_schema_ddl():
+            connection.execute(statement)
+        connection.execute(
+            """INSERT INTO files(
+                id, path, hash, mtime, size, analyzer_name, analyzer_version
+            ) VALUES (1, 'sample.py', 'hash', 1.0, 1, 'python', '1')"""
+        )
+        connection.executemany(
+            """INSERT INTO call_records(
+                file_id, owner_module, owner_name, owner_stable_id, kind, base,
+                target, target_identity_namespace, target_identity_value,
+                resolution_mode, origin, external_target_kind,
+                external_target_name, lineno, col_offset
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    None,
+                    "name",
+                    "",
+                    "first",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    1,
+                    0,
+                ),
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    None,
+                    "name",
+                    "",
+                    "second",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    2,
+                    0,
+                ),
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    None,
+                    "name",
+                    "",
+                    "first",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    3,
+                    0,
+                ),
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    None,
+                    "name",
+                    "",
+                    "first",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    4,
+                    0,
+                ),
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    None,
+                    "name",
+                    "",
+                    "second",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    5,
+                    0,
+                ),
+            ],
+        )
+        connection.executemany(
+            """INSERT INTO callable_ref_records(
+                file_id, owner_module, owner_name, kind, ref_kind, base, target,
+                external_target_kind, external_target_name, lineno, col_offset
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    "name",
+                    "attribute",
+                    "",
+                    "first_ref",
+                    None,
+                    None,
+                    1,
+                    0,
+                ),
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    "name",
+                    "attribute",
+                    "",
+                    "second_ref",
+                    None,
+                    None,
+                    2,
+                    0,
+                ),
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    "name",
+                    "attribute",
+                    "",
+                    "first_ref",
+                    None,
+                    None,
+                    3,
+                    0,
+                ),
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    "name",
+                    "attribute",
+                    "",
+                    "first_ref",
+                    None,
+                    None,
+                    4,
+                    0,
+                ),
+                (
+                    1,
+                    "pkg",
+                    "caller",
+                    "name",
+                    "attribute",
+                    "",
+                    "second_ref",
+                    None,
+                    None,
+                    5,
+                    0,
+                ),
+            ],
+        )
+
+        def graph_snapshot() -> tuple[
+            list[tuple[object, ...]], list[tuple[object, ...]]
+        ]:
+            """Return both derived graph tables in deterministic order."""
+            call_edges = connection.execute(
+                "SELECT * FROM call_edges ORDER BY caller_name, unresolved_identity"
+            ).fetchall()
+            callable_refs = connection.execute(
+                "SELECT * FROM callable_refs ORDER BY owner_name, unresolved_identity"
+            ).fetchall()
+            return call_edges, callable_refs
+
+        monkeypatch.setattr(
+            duckdb_graph_rebuild_module,
+            "_GRAPH_RECORD_BATCH_SIZE",
+            2,
+        )
+        duckdb_graph_rebuild_module._rebuild_graph_indexes(
+            cast("_DuckDBPersistenceConnection", connection)
+        )
+        small_page_snapshot = graph_snapshot()
+
+        assert len(small_page_snapshot[0]) == 2
+        assert len(small_page_snapshot[1]) == 2
+        assert {str(row[7]) for row in small_page_snapshot[0]} == {
+            '["name","","first"]',
+            '["name","","second"]',
+        }
+        assert {str(row[5]) for row in small_page_snapshot[1]} == {
+            '["name","","first_ref"]',
+            '["name","","second_ref"]',
+        }
+
+        monkeypatch.setattr(
+            duckdb_graph_rebuild_module,
+            "_GRAPH_RECORD_BATCH_SIZE",
+            10,
+        )
+        duckdb_graph_rebuild_module._rebuild_graph_indexes(
+            cast("_DuckDBPersistenceConnection", connection)
+        )
+        assert graph_snapshot() == small_page_snapshot
+
+        connection.execute("BEGIN TRANSACTION")
+        monkeypatch.setattr(
+            duckdb_graph_rebuild_module,
+            "_DERIVED_GRAPH_INDEX_DDL",
+            (*duckdb_support_module._DERIVED_GRAPH_INDEX_DDL, "INVALID SQL"),
+        )
+        with pytest.raises(duckdb.Error):
+            duckdb_graph_rebuild_module._rebuild_graph_indexes(
+                cast("_DuckDBPersistenceConnection", connection)
+            )
+        connection.execute("ROLLBACK")
+        assert graph_snapshot() == small_page_snapshot
     finally:
         connection.close()
 

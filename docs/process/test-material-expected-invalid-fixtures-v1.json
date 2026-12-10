@@ -110,6 +110,106 @@
         "path": ".artifacts/benchmarks/test-material/analyzer-main-20261127-r1/runs/analyzer-20261127-r2/stages/sqlite-structural/cpp-llvm-project/index-full/attempt-1/0.stdout",
         "sha256": "1e2d3686c69a4a277026dcffa7e1df2c05bb92ab0359ecc1604e44944fc26967"
       }
+    },
+    {
+      "repository": "shell-nvm",
+      "revision": "cd84623ab28093f8b13382001f590a3a1e36513b",
+      "path": "test/fast/Unit tests/mocks/project_dirs/inside-n_m-nested-pkg/node_modules/foo/package.json",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "analyzer_name": "json",
+      "error_type": "ValueError",
+      "diagnostic": "Unsupported JSON document in {repository}/test/fast/Unit tests/mocks/project_dirs/inside-n_m-nested-pkg/node_modules/foo/package.json: Expecting value at line 1 column 1",
+      "upstream_evidence": [
+        "test/fast/Unit tests/nvm_find_project_dir"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-shell-nvm.toml",
+        "sha256": "6de84daf1d3af119704c39d899673c92bb8154534cb6701412089c4b0858f5e1"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/expected-invalid-stress-final-20261129-r1/runs/stress-final-20261129-r1/stages/sqlite-st-exact/shell-nvm/index-full/attempt-1/0.stdout",
+        "sha256": "d5542a0e1c78878f35fd521c4596646370c448d59f3a3e52c415d111a4cc47f6"
+      }
+    },
+    {
+      "repository": "shell-nvm",
+      "revision": "cd84623ab28093f8b13382001f590a3a1e36513b",
+      "path": "test/fast/Unit tests/mocks/project_dirs/nested-both/package.json",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "analyzer_name": "json",
+      "error_type": "ValueError",
+      "diagnostic": "Unsupported JSON document in {repository}/test/fast/Unit tests/mocks/project_dirs/nested-both/package.json: Expecting value at line 1 column 1",
+      "upstream_evidence": [
+        "test/fast/Unit tests/nvm_find_project_dir"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-shell-nvm.toml",
+        "sha256": "6de84daf1d3af119704c39d899673c92bb8154534cb6701412089c4b0858f5e1"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/expected-invalid-stress-final-20261129-r1/runs/stress-final-20261129-r1/stages/sqlite-st-exact/shell-nvm/index-full/attempt-1/0.stdout",
+        "sha256": "d5542a0e1c78878f35fd521c4596646370c448d59f3a3e52c415d111a4cc47f6"
+      }
+    },
+    {
+      "repository": "shell-nvm",
+      "revision": "cd84623ab28093f8b13382001f590a3a1e36513b",
+      "path": "test/fast/Unit tests/mocks/project_dirs/nested-pkg/package.json",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "analyzer_name": "json",
+      "error_type": "ValueError",
+      "diagnostic": "Unsupported JSON document in {repository}/test/fast/Unit tests/mocks/project_dirs/nested-pkg/package.json: Expecting value at line 1 column 1",
+      "upstream_evidence": [
+        "test/fast/Unit tests/nvm_find_project_dir"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-shell-nvm.toml",
+        "sha256": "6de84daf1d3af119704c39d899673c92bb8154534cb6701412089c4b0858f5e1"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/expected-invalid-stress-final-20261129-r1/runs/stress-final-20261129-r1/stages/sqlite-st-exact/shell-nvm/index-full/attempt-1/0.stdout",
+        "sha256": "d5542a0e1c78878f35fd521c4596646370c448d59f3a3e52c415d111a4cc47f6"
+      }
+    },
+    {
+      "repository": "shell-nvm",
+      "revision": "cd84623ab28093f8b13382001f590a3a1e36513b",
+      "path": "test/fast/Unit tests/mocks/project_dirs/no-nesting-both/package.json",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "analyzer_name": "json",
+      "error_type": "ValueError",
+      "diagnostic": "Unsupported JSON document in {repository}/test/fast/Unit tests/mocks/project_dirs/no-nesting-both/package.json: Expecting value at line 1 column 1",
+      "upstream_evidence": [
+        "test/fast/Unit tests/nvm_find_project_dir"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-shell-nvm.toml",
+        "sha256": "6de84daf1d3af119704c39d899673c92bb8154534cb6701412089c4b0858f5e1"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/expected-invalid-stress-final-20261129-r1/runs/stress-final-20261129-r1/stages/sqlite-st-exact/shell-nvm/index-full/attempt-1/0.stdout",
+        "sha256": "d5542a0e1c78878f35fd521c4596646370c448d59f3a3e52c415d111a4cc47f6"
+      }
+    },
+    {
+      "repository": "shell-nvm",
+      "revision": "cd84623ab28093f8b13382001f590a3a1e36513b",
+      "path": "test/fast/Unit tests/mocks/project_dirs/no-nesting-pkg/package.json",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "analyzer_name": "json",
+      "error_type": "ValueError",
+      "diagnostic": "Unsupported JSON document in {repository}/test/fast/Unit tests/mocks/project_dirs/no-nesting-pkg/package.json: Expecting value at line 1 column 1",
+      "upstream_evidence": [
+        "test/fast/Unit tests/nvm_find_project_dir"
+      ],
+      "observed_config": {
+        "path": "configs/sqlite-structural-shell-nvm.toml",
+        "sha256": "6de84daf1d3af119704c39d899673c92bb8154534cb6701412089c4b0858f5e1"
+      },
+      "failure_receipt": {
+        "path": ".artifacts/benchmarks/test-material/expected-invalid-stress-final-20261129-r1/runs/stress-final-20261129-r1/stages/sqlite-st-exact/shell-nvm/index-full/attempt-1/0.stdout",
+        "sha256": "d5542a0e1c78878f35fd521c4596646370c448d59f3a3e52c415d111a4cc47f6"
+      }
     }
   ]
 }

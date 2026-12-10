@@ -849,6 +849,496 @@ def test_campaign_exit_accepts_only_explicitly_eligible_expected_fixture_partial
     assert RUNNER.campaign_exit_status([accepted, unexpected]) == 2
 
 
+def test_runtime_drift_retains_failed_checkpoint_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop a campaign when the installed plugin fingerprint changes.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable manifest and campaign root.
+    monkeypatch : pytest.MonkeyPatch
+        Supplies fresh runtime snapshots without changing installed packages.
+
+    Returns
+    -------
+    None
+        Drift is recorded durably and cannot be reported as a successful run.
+    """
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"temporary_root": str(tmp_path)}))
+    root = tmp_path / "run"
+    campaign = RUNNER.Campaign(manifest, root, False)
+    expected: dict[str, object] = {"plugin_sources": {"duckdb": "old"}}
+    monkeypatch.setattr(RUNNER, "runtime_identity_snapshot", lambda: expected)
+    assert not RUNNER.stop_on_runtime_drift(campaign, root, expected)
+    monkeypatch.setattr(
+        RUNNER,
+        "runtime_identity_snapshot",
+        lambda: {"plugin_sources": {"duckdb": "new"}},
+    )
+    assert RUNNER.stop_on_runtime_drift(campaign, root, expected)
+    receipt = json.loads(
+        (root / "stages/runtime-integrity/check/result.json").read_text()
+    )
+    assert receipt["status"] == "failed"
+    assert "plugin_sources" in receipt["reason"]
+    summary = json.loads((root / "summary.json").read_text())
+    assert summary["complete"] is False
+    assert RUNNER.campaign_exit_status(summary["results"]) == 1
+
+    campaign.expected_runtime = expected
+    process = Mock()
+    monkeypatch.setattr(subprocess, "Popen", process)
+    with pytest.raises(RuntimeError, match="runtime changed before"):
+        campaign.command("sqlite/repo/next", ["codira", "sym", "--json"])
+    process.assert_not_called()
+
+
+def test_runtime_drift_during_command_keeps_attempt_and_prevents_next_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop immediately after a measured command changes runtime identity.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable manifest and campaign root.
+    monkeypatch : pytest.MonkeyPatch
+        Simulates a successful command and a subsequent plugin change.
+
+    Returns
+    -------
+    None
+        The first attempt and failed integrity checkpoint remain durable.
+    """
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"temporary_root": str(tmp_path)}))
+    root = tmp_path / "run"
+    campaign = RUNNER.Campaign(manifest, root, False)
+    expected: dict[str, object] = {"plugin_sources": {"duckdb": "old"}}
+    campaign.expected_runtime = expected
+    snapshot = Mock(side_effect=[expected, {"plugin_sources": {"duckdb": "new"}}])
+    monkeypatch.setattr(RUNNER, "runtime_identity_snapshot", snapshot)
+
+    def simulate(
+        argv: list[str], *, stdout: TextIO, **options: object
+    ) -> SimpleNamespace:
+        """Emit one successful JSON command response.
+
+        Parameters
+        ----------
+        argv : list of str
+            Invocation arguments.
+        stdout : TextIO
+            Stage-owned output file.
+        **options : object
+            Other process options.
+
+        Returns
+        -------
+        types.SimpleNamespace
+            Simulated completed child process.
+        """
+        stdout.write('{"status":"ok"}')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "Popen", simulate)
+    monkeypatch.setattr(RUNNER, "wait_for_resources", lambda process, limit: 0)
+    with pytest.raises(RuntimeError, match="runtime changed during"):
+        campaign.command("sqlite/repo/first", ["codira", "caps", "--json"])
+    assert (root / "stages/sqlite/repo/first/result.json").is_file()
+    assert (root / "stages/runtime-integrity/check/result.json").is_file()
+    assert RUNNER.campaign_exit_status(campaign.results) == 1
+
+
+def test_out_of_scope_only_requires_pinned_inventory_and_complete_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Qualify only proven unsupported paths without hiding raw coverage.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Isolated source, manifest, and retained index response.
+    monkeypatch : pytest.MonkeyPatch
+        Supplies a controlled fresh-audit result for embedding propagation.
+
+    Returns
+    -------
+    None
+        Relevant, unknown, or incompletely evidenced gaps remain nonzero.
+    """
+    root = tmp_path / "source"
+    root.mkdir()
+    issue = {
+        "path": str(root / "workflow.yaml"),
+        "reason": "no registered analyzer accepts this file type/content combination",
+    }
+    stdout = tmp_path / "index.json"
+    stdout.write_text(json.dumps({"coverage_issues": [issue]}))
+    coverage = {
+        "usable": True,
+        "partial": False,
+        "complete": False,
+        "failed_file_count": 0,
+        "failed_paths": [],
+        "attempted_file_count": 3,
+        "indexed_file_count": 3,
+        "issue_count": 1,
+    }
+    repo = {
+        "path": str(root),
+        "revision": "a" * 40,
+        "repository_scope_config_sha256": {"sqlite": "b" * 64},
+    }
+    inventory = {
+        "status": "passed",
+        "revision": "a" * 40,
+        "profile": "sqlite",
+        "config_sha256": "b" * 64,
+        "sha256": "c" * 64,
+        "analyzers": [{"name": "python", "discovery_globs": ["*.py"]}],
+    }
+    sample: dict[str, Any] = {
+        "status": "partial",
+        "index_coverage": coverage,
+        "stdout": str(stdout),
+    }
+    RUNNER.accept_out_of_scope_index(sample, repo, root, inventory)
+    assert sample["out_of_scope_coverage_status"]["eligibility"] == "eligible"
+    assert sample["index_coverage"] == coverage
+    assert "expected_invalid_fixture_status" not in sample
+    assert RUNNER.campaign_exit_status([sample]) == 0
+    incremental: dict[str, Any] = {
+        "status": "partial",
+        "index_coverage": {**coverage},
+        "stdout": str(stdout),
+    }
+    RUNNER.annotate_expected_fixture_sample(
+        incremental,
+        {"repositories": [{**repo, "label": "repo"}]},
+        "sqlite/repo/index-incremental",
+        ["codira", "index", "--workspace", "member", "--json"],
+        inventory,
+    )
+    assert RUNNER.supported_coverage_policy(incremental) is not None
+
+    for changed_issue, changed_coverage, changed_inventory in (
+        ({**issue, "path": str(root / "missed.py")}, coverage, inventory),
+        (
+            {**issue, "reason": "Tree-sitter recovered from a syntax error"},
+            coverage,
+            inventory,
+        ),
+        (issue, {**coverage, "issue_count": 2}, inventory),
+        (issue, {**coverage, "failed_file_count": 1}, inventory),
+        (issue, coverage, {**inventory, "config_sha256": "d" * 64}),
+    ):
+        stdout.write_text(json.dumps({"coverage_issues": [changed_issue]}))
+        rejected = {
+            "status": "partial",
+            "index_coverage": changed_coverage,
+            "stdout": str(stdout),
+        }
+        RUNNER.accept_out_of_scope_index(rejected, repo, root, changed_inventory)
+        assert "out_of_scope_coverage_status" not in rejected
+        assert RUNNER.campaign_exit_status([rejected]) == 2
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"temporary_root": str(tmp_path)}))
+    campaign = RUNNER.Campaign(manifest, tmp_path / "run", True)
+    result = {"key": "sqlite/repo/read", "status": "partial", "samples": []}
+    campaign.apply_coverage(result, coverage, sample["out_of_scope_coverage_status"])
+    assert result["comparison_group"] == "out_of_scope_policy"
+    assert "expected_invalid_fixture_status" not in result
+
+    audit = {"status": "partial", "index_coverage": coverage, "stdout": str(stdout)}
+    stdout.write_text(json.dumps({"results": [issue]}))
+    RUNNER.qualify_coverage_command(
+        audit, repo, root, inventory, sample["out_of_scope_coverage_status"]
+    )
+    assert RUNNER.supported_coverage_policy(audit) is not None
+    stdout.write_text(
+        json.dumps({"results": [{**issue, "path": str(root / "other.yaml")}]})
+    )
+    replaced_audit = {
+        "status": "partial",
+        "index_coverage": coverage,
+        "stdout": str(stdout),
+    }
+    RUNNER.qualify_coverage_command(
+        replaced_audit, repo, root, inventory, sample["out_of_scope_coverage_status"]
+    )
+    assert RUNNER.supported_coverage_policy(replaced_audit) is None
+    stdout.write_text(json.dumps({"results": [issue]}))
+    campaign.spec["repositories"] = [{**repo, "label": "repo"}]
+    campaign.member_analyzer_inventory["member"] = inventory
+    campaign.member_expected_invalid_fixture_status["member"] = sample[
+        "out_of_scope_coverage_status"
+    ]
+    monkeypatch.setattr(campaign, "member_generation", lambda workspace: 3)
+    measured_audit: dict[str, Any] = {
+        "status": "partial",
+        "index_coverage": coverage,
+        "stdout": str(stdout),
+    }
+    campaign.annotate_command_sample(
+        measured_audit, "sqlite/repo/cov", ["codira", "cov", "--workspace", "member"], 3
+    )
+    assert RUNNER.supported_coverage_policy(measured_audit) is not None
+    changed_generation = {
+        "status": "partial",
+        "index_coverage": coverage,
+        "stdout": str(stdout),
+    }
+    campaign.annotate_command_sample(
+        changed_generation,
+        "sqlite/repo/cov",
+        ["codira", "cov", "--workspace", "member"],
+        2,
+    )
+    assert RUNNER.supported_coverage_policy(changed_generation) is None
+    stdout.write_text(
+        json.dumps({"results": [{**issue, "path": str(root / "missed.py")}]})
+    )
+    unexpected_audit = {
+        "status": "partial",
+        "index_coverage": coverage,
+        "stdout": str(stdout),
+    }
+    RUNNER.qualify_coverage_command(
+        unexpected_audit, repo, root, inventory, sample["out_of_scope_coverage_status"]
+    )
+    assert RUNNER.supported_coverage_policy(unexpected_audit) is None
+    read_result = {
+        "key": "sqlite/repo/cov",
+        "argv": ["codira", "cov"],
+        "status": "partial",
+        "samples": [unexpected_audit],
+    }
+    campaign.apply_coverage(
+        read_result, coverage, sample["out_of_scope_coverage_status"]
+    )
+    assert RUNNER.campaign_exit_status([read_result]) == 2
+
+    campaign.member_expected_invalid_fixture_status["member"] = sample[
+        "out_of_scope_coverage_status"
+    ]
+    campaign.member_coverage["member"] = coverage
+    embedding: dict[str, Any] = {"status": "partial", "index_coverage": {**coverage}}
+    campaign.inherit_expected_fixture_status(
+        embedding, ["codira", "index", "--workspace", "member", "--embeddings-only"]
+    )
+    assert RUNNER.supported_coverage_policy(embedding) is None
+    monkeypatch.setattr(campaign, "probe_member_coverage_policy", lambda *args: True)
+    campaign.inherit_expected_fixture_status(
+        embedding, ["codira", "index", "--workspace", "member", "--embeddings-only"]
+    )
+    assert RUNNER.supported_coverage_policy(embedding) is not None
+    embedding["index_coverage"]["indexed_file_count"] = 2
+    embedding.pop("out_of_scope_coverage_status")
+    campaign.inherit_expected_fixture_status(
+        embedding, ["codira", "index", "--workspace", "member", "--embeddings-only"]
+    )
+    assert RUNNER.campaign_exit_status([embedding]) == 2
+
+    mcp_result: dict[str, Any] = {"status": "partial"}
+    responses = [
+        {"response": {"provenance": {"generation": 1, "index_coverage": coverage}}}
+    ]
+    RUNNER.inherit_mcp_coverage_policy(
+        mcp_result, responses, coverage, sample["out_of_scope_coverage_status"], 1
+    )
+    assert RUNNER.campaign_exit_status([mcp_result]) == 0
+    missing_provenance: dict[str, Any] = {"status": "partial"}
+    RUNNER.inherit_mcp_coverage_policy(
+        missing_provenance,
+        [*responses, {"response": {}}],
+        coverage,
+        sample["out_of_scope_coverage_status"],
+        1,
+    )
+    assert RUNNER.campaign_exit_status([missing_provenance]) == 2
+    changed = {**coverage, "indexed_file_count": 2}
+    unexpected_mcp: dict[str, Any] = {"status": "partial"}
+    RUNNER.inherit_mcp_coverage_policy(
+        unexpected_mcp,
+        [{"response": {"provenance": {"generation": 1, "index_coverage": changed}}}],
+        coverage,
+        sample["out_of_scope_coverage_status"],
+        1,
+    )
+    assert RUNNER.campaign_exit_status([unexpected_mcp]) == 2
+    stale_mcp: dict[str, Any] = {"status": "partial"}
+    RUNNER.inherit_mcp_coverage_policy(
+        stale_mcp, responses, coverage, sample["out_of_scope_coverage_status"], 2
+    )
+    assert RUNNER.campaign_exit_status([stale_mcp]) == 2
+    new_issue_count = {**coverage, "issue_count": 99}
+    unexpected_mcp = {"status": "partial"}
+    RUNNER.inherit_mcp_coverage_policy(
+        unexpected_mcp,
+        [
+            {
+                "response": {
+                    "provenance": {"generation": 1, "index_coverage": new_issue_count}
+                }
+            }
+        ],
+        coverage,
+        sample["out_of_scope_coverage_status"],
+        1,
+    )
+    assert RUNNER.campaign_exit_status([unexpected_mcp]) == 2
+
+    embedding["index_coverage"] = {**coverage, "issue_count": 99}
+    campaign.inherit_expected_fixture_status(
+        embedding, ["codira", "index", "--workspace", "member", "--embeddings-only"]
+    )
+    assert RUNNER.campaign_exit_status([embedding]) == 2
+
+
+def test_llvm_jsonl_scope_pins_reader_and_valid_records(tmp_path: Path) -> None:
+    """Keep the LLVM JSON Lines rule tied to its exact reader and valid fixture.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable LLVM-shaped source tree.
+
+    Returns
+    -------
+    None
+        Invalid records or changed reader evidence cannot generate the rule.
+    """
+    reader = tmp_path / "llvm/utils/llvm-original-di-preservation.py"
+    fixture = (
+        tmp_path / "llvm/test/tools/llvm-original-di-preservation/Inputs/origin.json"
+    )
+    reader.parent.mkdir(parents=True)
+    fixture.parent.mkdir(parents=True)
+    reader.write_text(
+        "for json_object_line in json_objects_file:\n    loads(json_object_line)\n"
+    )
+    fixture.write_text('{"a":1}\n{"b":2}\n')
+    record = RUNNER.llvm_jsonl_scope_record(tmp_path, "a" * 40)
+    assert record["sample_sha256"] == RUNNER.digest(fixture)
+    assert fixture.match(record["pattern"])
+    fixture.write_text('{"a":1}\n{"broken":}\n')
+    with pytest.raises(ValueError, match="invalid record"):
+        RUNNER.llvm_jsonl_scope_record(tmp_path, "a" * 40)
+
+
+def test_scope_audit_requires_same_generation_and_exact_issues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bind fresh coverage evidence to an unchanged structural generation.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable workspace, generation and audit output.
+    monkeypatch : pytest.MonkeyPatch
+        Simulates the coverage subprocess and optional generation drift.
+
+    Returns
+    -------
+    None
+        Changed generations or same-count replacement issues are rejected.
+    """
+    root = tmp_path / "source"
+    root.mkdir()
+    state = tmp_path / "state"
+    generation = state / ".codira/index-generation.json"
+    generation.parent.mkdir(parents=True)
+    generation.write_text(json.dumps({"state": "ready", "generation": 3}))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"temporary_root": str(tmp_path)}))
+    campaign = RUNNER.Campaign(manifest, tmp_path / "run", False)
+    repo = {
+        "path": str(root),
+        "revision": "a" * 40,
+        "repository_scope_config_sha256": {"sqlite": "b" * 64},
+    }
+    inventory = {
+        "status": "passed",
+        "revision": "a" * 40,
+        "profile": "sqlite",
+        "config_sha256": "b" * 64,
+        "analyzers": [{"name": "python", "discovery_globs": ["*.py"]}],
+    }
+    issue = {
+        "path": str(root / "unsupported.yaml"),
+        "reason": "no registered analyzer accepts this file type/content combination",
+    }
+    coverage = {
+        "usable": True,
+        "partial": False,
+        "complete": False,
+        "indexed_file_count": 1,
+        "attempted_file_count": 1,
+        "failed_file_count": 0,
+        "failed_paths": [],
+    }
+    policy: dict[str, Any] = {
+        "classification": "out_of_scope_only",
+        "eligibility": "eligible",
+        "matched_failures": [],
+        "coverage_issue_sha256": RUNNER.coverage_issue_digest([issue], root),
+    }
+    campaign.member_states["member"] = state
+    campaign.member_repositories["member"] = repo
+    campaign.member_analyzer_inventory["member"] = inventory
+    sample: dict[str, Any] = {
+        "stdout": str(tmp_path / "stage.stdout"),
+        "coverage_policy_generation_before": 3,
+    }
+    current_issue = [issue]
+    drift = False
+
+    def simulate(
+        argv: list[str], *, stdout: TextIO, **kwargs: object
+    ) -> SimpleNamespace:
+        """Return a retained coverage response for the test workspace.
+
+        Parameters
+        ----------
+        argv : list of str
+            Coverage command arguments.
+        stdout : TextIO
+            Owned output file.
+        **kwargs : object
+            Other subprocess settings.
+
+        Returns
+        -------
+        types.SimpleNamespace
+            Successful simulated command.
+        """
+        stdout.write(
+            json.dumps(
+                {
+                    "status": "incomplete",
+                    "index_coverage": coverage,
+                    "results": current_issue,
+                }
+            )
+        )
+        if drift:
+            generation.write_text(json.dumps({"state": "ready", "generation": 4}))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", simulate)
+    assert campaign.probe_member_coverage_policy("member", sample, policy)
+    current_issue[:] = [{**issue, "path": str(root / "different.yaml")}]
+    assert not campaign.probe_member_coverage_policy("member", sample, policy)
+    current_issue[:] = [issue]
+    drift = True
+    assert not campaign.probe_member_coverage_policy("member", sample, policy)
+
+
 def test_prepared_manifest_binds_reviewed_fixtures_to_revision_and_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
