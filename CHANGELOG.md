@@ -1,3 +1,11 @@
+## [2.5.4](https://github.com/marco0560/codira/compare/v2.5.3...v2.5.4) (2026-12-10)
+
+### Bug Fixes
+
+* expand benchmark source coverage safely ([f2e3578](https://github.com/marco0560/codira/commit/f2e35780d7037f80c94f6aa09abcf7eaf6ca7acb))
+* improve benchmark reliability and coverage diagnostics ([b9e372d](https://github.com/marco0560/codira/commit/b9e372d24e52fbe204331ba638ffe208e9fc7f01))
+* strengthen benchmark reliability and provenance ([3b12154](https://github.com/marco0560/codira/commit/3b121547c4bae6049029d93fea184e3f0573e084))
+
 ## [2.5.3](https://github.com/marco0560/codira/compare/v2.5.2...v2.5.3) (2026-11-21)
 
 ### Bug Fixes
