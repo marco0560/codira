@@ -31,6 +31,7 @@ from tree_sitter_python import language
 
 from codira_analyzer_python.grammar_recovery import (
     invalid_attribute_offsets,
+    lazy_import_offsets,
     python_parse_root,
     type_default_offsets,
 )
@@ -361,6 +362,10 @@ def _target_syntax_features(
                     "type_parameter_default", "3.13", row + 1, offset - line_starts[row]
                 )
             )
+    for offset in lazy_import_offsets(source, root):
+        row = source[:offset].count(b"\n")
+        column = offset - (source.rfind(b"\n", 0, offset) + 1)
+        features.append(TargetSyntaxFeature("lazy_import", "3.15", row + 1, column))
     return tuple(
         sorted(
             features,
@@ -981,6 +986,9 @@ def _import_rows(node: Node, source: bytes) -> list[dict[str, Any]]:
     if match is None:
         return []
     module, names = match.groups()
+    names = names.strip()
+    if names.startswith("(") and names.endswith(")"):
+        names = names[1:-1]
     return [
         {
             "name": f"{module}.{part.strip().split(' as ')[0]}"
@@ -989,7 +997,8 @@ def _import_rows(node: Node, source: bytes) -> list[dict[str, Any]]:
             "alias": (part.strip().split(" as ", 1)[1] if " as " in part else None),
             "lineno": line,
         }
-        for part in names.strip("() ").split(",")
+        for part in names.split(",")
+        if part.strip()
     ]
 
 

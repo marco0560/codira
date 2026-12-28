@@ -361,15 +361,13 @@ def _normalize_jsonc(text: str) -> tuple[str, bool]:
     return "".join(output), changed
 
 
-def _parse_jsonl_text(text: str, *, minimum_records: int) -> list[object]:
+def _parse_jsonl_text(text: str) -> list[object]:
     """Validate JSON Lines records without retaining their decoded values.
 
     Parameters
     ----------
     text : str
         Candidate JSON Lines source text.
-    minimum_records : int
-        Minimum number of complete records required for recognition.
 
     Returns
     -------
@@ -380,20 +378,16 @@ def _parse_jsonl_text(text: str, *, minimum_records: int) -> list[object]:
     Raises
     ------
     ValueError
-        If a record is blank or invalid, or there are too few records.
+        If a nonblank record is invalid.
     """
-    record_count = 0
     for line_number, line in enumerate(StringIO(text), start=1):
         if not line.strip():
-            raise ValueError(f"blank JSON Lines record at line {line_number}")
+            continue
         try:
             _parse_json_text(line)
         except ValueError as exc:
             msg = f"invalid JSON Lines record at line {line_number}: {exc}"
             raise ValueError(msg) from exc
-        record_count += 1
-    if record_count < minimum_records:
-        raise ValueError(f"expected at least {minimum_records} JSON Lines records")
     return []
 
 
@@ -429,7 +423,7 @@ def _load_json_document_with_format(
 
     if path.suffix == ".jsonl":
         try:
-            return _parse_jsonl_text(text, minimum_records=1), "jsonl"
+            return _parse_jsonl_text(text), "jsonl"
         except ValueError as exc:
             msg = f"Unsupported JSON Lines document in {path}: {exc}"
             raise ValueError(msg) from exc
@@ -458,7 +452,7 @@ def _load_json_document_with_format(
                 # An explicit path scope can identify an empty fixture as an
                 # empty JSON Lines stream. Unscoped files retain the strict
                 # JSON/JSONC behavior above.
-                return _parse_jsonl_text(text, minimum_records=0), "jsonl"
+                return _parse_jsonl_text(text), "jsonl"
             except ValueError:
                 pass
         if jsonc_error is not None:
@@ -1700,14 +1694,14 @@ class JsonAnalyzer:
     - conservatively recognized generic manifests
     - valid JSON documents without a recognized domain-specific family
     - JSONC documents with comments or trailing commas
-    - JSON Lines documents with one strict JSON value per line
+    - JSON Lines documents with one strict JSON value per nonblank line
 
     Generic documents receive a module and JSON facet without inferred
     domain-specific facts. Malformed JSON files fail visibly.
     """
 
     name = "json"
-    version = "8"
+    version = "9"
     discovery_globs: tuple[str, ...] = ("*.json", "*.jsonc", "*.jsonl")
     default_coverage_roots: tuple[str, ...] = ("config", ".github", "scripts")
 

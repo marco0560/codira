@@ -121,6 +121,104 @@ def _tokens(source: bytes) -> tuple[_Token, ...] | None:
     return tuple(result)
 
 
+def _lazy_candidates(
+    source: bytes, tokens: tuple[_Token, ...]
+) -> tuple[tuple[int, int], ...]:
+    """Find same-line lazy prefixes and the following import keyword.
+
+    Parameters
+    ----------
+    source : bytes
+        Original UTF-8 source.
+    tokens : tuple[_Token, ...]
+        Significant tokens from the original source.
+
+    Returns
+    -------
+    tuple of tuple of int
+        Prefix and import-keyword byte offsets, before syntax validation.
+    """
+    found = []
+    for token, following in zip(tokens, tokens[1:]):
+        gap = source[token.end : following.start]
+        if (
+            token.kind == tokenize.NAME
+            and token.text == "lazy"
+            and following.text in {"import", "from"}
+            and gap
+            and not gap.strip(b" \t")
+        ):
+            found.append((token.start, following.start))
+    return tuple(found)
+
+
+def _valid_lazy_candidates(root: Node, candidates: tuple[tuple[int, int], ...]) -> bool:
+    """Check transformed imports against the lazy-import scope restrictions.
+
+    Parameters
+    ----------
+    root : tree_sitter.Node
+        Error-free transformed source tree.
+    candidates : tuple of tuple of int
+        Original prefix and import-keyword offsets.
+
+    Returns
+    -------
+    bool
+        Whether every candidate is a permitted import statement.
+    """
+    wanted = {keyword for _, keyword in candidates}
+    found: set[int] = set()
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        pending.extend(node.children)
+        if node.start_byte not in wanted or node.type not in {
+            "import_statement",
+            "import_from_statement",
+        }:
+            continue
+        if any(child.type == "wildcard_import" for child in node.named_children):
+            return False
+        parent = node.parent
+        while parent is not None:
+            if parent.type in {
+                "function_definition",
+                "class_definition",
+                "try_statement",
+            }:
+                return False
+            parent = parent.parent
+        found.add(node.start_byte)
+    return found == wanted
+
+
+def lazy_import_offsets(source: bytes, root: Node) -> tuple[int, ...]:
+    """Return validated lazy-import prefix offsets from an error-free tree.
+
+    Parameters
+    ----------
+    source : bytes
+        Original UTF-8 source.
+    root : tree_sitter.Node
+        Original or recovered syntax root.
+
+    Returns
+    -------
+    tuple of int
+        Byte offsets of recognized lazy-import prefixes.
+    """
+    if root.has_error:
+        return ()
+    tokens = _tokens(source)
+    if tokens is None:
+        return ()
+    candidates = _lazy_candidates(source, tokens)
+    if not _valid_lazy_candidates(root, candidates):
+        return ()
+    return tuple(prefix for prefix, _ in candidates)
+
+
 def _brackets(tokens: tuple[_Token, ...]) -> tuple[dict[int, int], list[int | None]]:
     """Collect matching delimiters and each token's enclosing opener.
 
@@ -401,7 +499,7 @@ def python_parse_root(source: bytes, parser: Parser) -> Node:
 
     Notes
     -----
-    Only type-default separators, parenthesized starred subscript operands,
+    Only lazy imports, type-default separators, parenthesized starred subscript operands,
     independently valid slice annotations and whitespace after a dot inside
     delimiters are adapted. The final view must parse wholly without errors.
     Tree edits restore coordinates without reparsing the original grammar gaps.
@@ -415,6 +513,8 @@ def python_parse_root(source: bytes, parser: Parser) -> Node:
     pairs, parents = _brackets(tokens)
     types, parameters = _headers(tokens, pairs)
     edits = _annotation_edits(source, tokens, pairs, parents, parameters, parser)
+    lazy_candidates = _lazy_candidates(source, tokens)
+    edits.extend(_Edit(start, keyword, b"") for start, keyword in lazy_candidates)
     edits.extend(
         _Edit(offset, offset + 1, b":")
         for offset in _default_offsets(tokens, pairs, parents, types)
@@ -491,4 +591,6 @@ def python_parse_root(source: bytes, parser: Parser) -> Node:
             old_end_point=(old_row, end - line_starts[old_row]),
             new_end_point=new_point,
         )
+    if not _valid_lazy_candidates(tree.root_node, lazy_candidates):
+        return original.root_node
     return tree.root_node

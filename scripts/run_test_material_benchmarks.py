@@ -1448,13 +1448,18 @@ def load_expected_invalid_fixture_catalog() -> tuple[dict[str, Any], str]:
     return catalog, digest(catalog_path)
 
 
-def tracked_source_scope_record(repo: dict[str, Any]) -> dict[str, Any]:
+def tracked_source_scope_record(
+    repo: dict[str, Any], *, include_prometheus_jsonl: bool = True
+) -> dict[str, Any]:
     """Derive tracked excluded-tree prefixes and pin the full Git path inventory.
 
     Parameters
     ----------
     repo : dict
         Pinned repository manifest entry.
+    include_prometheus_jsonl : bool, optional
+        Include the reviewed Prometheus rule for newly prepared campaigns.
+        Disable it when validating an older inventory without that rule.
 
     Returns
     -------
@@ -1499,7 +1504,63 @@ def tracked_source_scope_record(repo: dict[str, Any]) -> dict[str, Any]:
         record["jsonl_scope"] = zed_jsonl_scope_record(root, head)
     elif repo["label"] == "cpp-llvm-project":
         record["jsonl_scope"] = llvm_jsonl_scope_record(root, head)
+    elif repo["label"] == "go-prometheus" and include_prometheus_jsonl:
+        record["jsonl_scope"] = prometheus_jsonl_scope_record(root, head)
     return record
+
+
+def prometheus_jsonl_scope_record(root: Path, revision: str) -> dict[str, str]:
+    """Pin the Prometheus line-oriented reader and its JSON-record fixture.
+
+    Parameters
+    ----------
+    root : pathlib.Path
+        Pinned Prometheus checkout.
+    revision : str
+        Manifest-pinned Git revision.
+
+    Returns
+    -------
+    dict of str to str
+        Exact fixture rule and source evidence digests.
+    """
+    evidence_path = "model/labels/test_utils.go"
+    sample_path = "tsdb/testdata/20kseries.json"
+    pattern = "**/" + sample_path
+    evidence = root / evidence_path
+    sample = root / sample_path
+    text = evidence.read_text(encoding="utf-8")
+    if not all(
+        marker in text
+        for marker in ("func ReadLabels(", "scanner.Scan()", "scanner.Text()")
+    ):
+        reject(
+            "pinned Prometheus JSON Lines evidence no longer matches the reviewed reader"
+        )
+    if not sample.match(pattern) or not sample.is_file():
+        reject(
+            "pinned Prometheus JSON Lines fixture does not match its configured path rule"
+        )
+    count = 0
+    try:
+        with sample.open(encoding="utf-8") as stream:
+            for line in stream:
+                json.loads(line)
+                count += 1
+    except ValueError as exc:
+        reject(
+            f"pinned Prometheus JSON Lines fixture contains an invalid record: {exc}"
+        )
+    if count < 2:
+        reject("pinned Prometheus JSON Lines fixture no longer has multiple records")
+    return {
+        "revision": revision,
+        "pattern": pattern,
+        "evidence_path": evidence_path,
+        "evidence_sha256": digest(evidence),
+        "sample_path": sample_path,
+        "sample_sha256": digest(sample),
+    }
 
 
 def llvm_jsonl_scope_record(root: Path, revision: str) -> dict[str, str]:
@@ -1676,7 +1737,10 @@ def validate_tracked_source_scope(manifest: Path, spec: dict[str, Any]) -> None:
         if digest(path) != record.get("inventory_sha256"):
             reject(f"tracked-source inventory digest mismatch: {repo['label']}")
         saved = json.loads(path.read_text())
-        current = tracked_source_scope_record(repo)
+        if repo["label"] == "go-prometheus" and "jsonl_scope" not in saved:
+            current = tracked_source_scope_record(repo, include_prometheus_jsonl=False)
+        else:
+            current = tracked_source_scope_record(repo)
         if (
             saved != {**current, "tracked_paths": current.pop("tracked_paths")}
             or record.get("revision") != repo["revision"]

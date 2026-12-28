@@ -1200,6 +1200,36 @@ def test_out_of_scope_only_requires_pinned_inventory_and_complete_evidence(
     assert RUNNER.campaign_exit_status([embedding]) == 2
 
 
+def test_prometheus_jsonl_scope_pins_reader_and_valid_records(tmp_path: Path) -> None:
+    """Keep the Prometheus path rule tied to its reader and valid fixture.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Disposable Prometheus-shaped source tree.
+
+    Returns
+    -------
+    None
+        Changed reader evidence and malformed records cannot generate the rule.
+    """
+    reader = tmp_path / "model/labels/test_utils.go"
+    fixture = tmp_path / "tsdb/testdata/20kseries.json"
+    reader.parent.mkdir(parents=True)
+    fixture.parent.mkdir(parents=True)
+    reader.write_text("func ReadLabels(\nfor scanner.Scan() { scanner.Text() }\n")
+    fixture.write_text('{"a":1}\n{"b":2}\n')
+    record = RUNNER.prometheus_jsonl_scope_record(tmp_path, "a" * 40)
+    assert record["sample_sha256"] == RUNNER.digest(fixture)
+    assert fixture.match(record["pattern"])
+    fixture.write_text('{"a":1}\n{"broken":}\n')
+    with pytest.raises(ValueError, match="invalid record"):
+        RUNNER.prometheus_jsonl_scope_record(tmp_path, "a" * 40)
+    reader.write_text("func ReadLabels() {}\n")
+    with pytest.raises(ValueError, match="reviewed reader"):
+        RUNNER.prometheus_jsonl_scope_record(tmp_path, "a" * 40)
+
+
 def test_llvm_jsonl_scope_pins_reader_and_valid_records(tmp_path: Path) -> None:
     """Keep the LLVM JSON Lines rule tied to its exact reader and valid fixture.
 
@@ -1467,8 +1497,9 @@ def test_prepared_manifest_binds_reviewed_fixtures_to_revision_and_config(
         )
 
 
+@pytest.mark.parametrize("label", ["fixture", "go-prometheus"])
 def test_preparation_pins_tracked_source_scope_in_configs_and_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str
 ) -> None:
     """Bind generated repository-scope settings to a tracked-path inventory.
 
@@ -1478,6 +1509,8 @@ def test_preparation_pins_tracked_source_scope_in_configs_and_receipt(
         Disposable prepared-manifest root.
     monkeypatch : pytest.MonkeyPatch
         Supplies deterministic tracked-path scope evidence.
+    label : str
+        Generic or legacy Prometheus inventory identity.
 
     Returns
     -------
@@ -1485,13 +1518,13 @@ def test_preparation_pins_tracked_source_scope_in_configs_and_receipt(
         Each output config and the full tracked inventory are pinned and verified.
     """
     repo = {
-        "label": "fixture",
+        "label": label,
         "path": str(tmp_path / "repo"),
         "revision": "b" * 40,
         "configs": {"sqlite": "configs/sqlite.toml"},
     }
     record = {
-        "repository": "fixture",
+        "repository": label,
         "revision": repo["revision"],
         "tracked_path_count": 2,
         "tracked_path_inventory_sha256": "c" * 64,
@@ -1500,9 +1533,29 @@ def test_preparation_pins_tracked_source_scope_in_configs_and_receipt(
         "include_tracked_file_symlinks": True,
         "include_all_tracked_analyzer_paths": True,
     }
-    monkeypatch.setattr(
-        RUNNER, "tracked_source_scope_record", lambda _repo: record.copy()
-    )
+    calls: list[bool] = []
+
+    def scope_record(
+        _repo: dict[str, Any], *, include_prometheus_jsonl: bool = True
+    ) -> dict[str, Any]:
+        """Return the retained inventory and record its compatibility mode.
+
+        Parameters
+        ----------
+        _repo : dict
+            Repository manifest entry.
+        include_prometheus_jsonl : bool, optional
+            Whether the new Prometheus rule is requested.
+
+        Returns
+        -------
+        dict
+            Simulated tracked-source inventory.
+        """
+        calls.append(include_prometheus_jsonl)
+        return record.copy()
+
+    monkeypatch.setattr(RUNNER, "tracked_source_scope_record", scope_record)
     destination = tmp_path / "plan"
     destination.mkdir()
     spec: dict[str, Any] = {"repositories": [repo]}
@@ -1523,6 +1576,7 @@ def test_preparation_pins_tracked_source_scope_in_configs_and_receipt(
     config_path.parent.mkdir(parents=True)
     config_path.write_text(documents["configs/sqlite.toml"])
     RUNNER.validate_tracked_source_scope(destination / "manifest.json", spec)
+    assert calls == ([True, False] if label == "go-prometheus" else [True, True])
 
 
 def test_zed_jsonl_rule_is_narrow_and_provenance_bound(

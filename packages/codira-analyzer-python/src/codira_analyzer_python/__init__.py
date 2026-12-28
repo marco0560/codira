@@ -76,7 +76,7 @@ __all__ = ["PythonAnalyzer", "build_analyzer"]
 ArtifactT = TypeVar("ArtifactT")
 _PYTHON_BUILTINS = frozenset(dir(builtins))
 _PYTHON_STDLIB_MODULES = frozenset(sys.stdlib_module_names)
-_SYNTAX_ARTIFACT_REVISION = "tree-sitter-python-0.25.0-artifacts-v2"
+_SYNTAX_ARTIFACT_REVISION = "tree-sitter-python-0.25.0-artifacts-v3"
 _GRAMMAR_IDENTITY = PYTHON_TARGET_GRAMMAR
 _ALL_ARTIFACT_CATEGORIES = (
     "module",
@@ -971,7 +971,7 @@ class PythonAnalyzer:
     """
 
     name = "python"
-    version = "14"
+    version = "15"
     discovery_globs: tuple[str, ...] = ("*.py",)
     default_coverage_roots: tuple[str, ...] = ("src", "tests", "scripts")
 

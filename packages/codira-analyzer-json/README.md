@@ -22,14 +22,14 @@ constants remain visible analysis failures. JSONC files receive both `json` and
 `jsonc` facets, including the workspace files under `.vscode`. Both `.json` and
 `.jsonc` filenames are discovered.
 
-Files ending in `.jsonl` are validated one strict JSON value per line and
-receive `json` and `jsonl` facets; record values are discarded rather than
-expanded into declarations. A `.json` file is treated as JSON Lines only when
-its path matches an explicit `jsonl_paths` analyzer configuration pattern and
-it contains at least two valid records. This keeps concatenated JSON fixtures
-visible as invalid by default. Blank lines and any malformed record fail
-analysis. JSON Lines source text is still read in full, but decoded record
-objects are not retained.
+Files ending in `.jsonl` are validated as one strict JSON value per nonblank
+line and receive `json` and `jsonl` facets; record values are discarded rather
+than expanded into declarations. A `.json` file is treated as JSON Lines only
+when its path matches an explicit `jsonl_paths` analyzer configuration pattern
+and strict JSON or JSONC parsing fails. This keeps concatenated JSON fixtures
+visible as invalid by default. Empty streams and blank lines are accepted; any
+malformed nonblank record fails analysis. JSON Lines source text is still read
+in full, but decoded record objects are not retained.
 
 Repository-local editable install:
 

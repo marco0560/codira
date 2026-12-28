@@ -56,7 +56,7 @@ def test_json_package_builds_expected_analyzer() -> None:
 
     assert isinstance(analyzer, JsonAnalyzer)
     assert analyzer.name == "json"
-    assert analyzer.version == "8"
+    assert analyzer.version == "9"
 
 
 def test_json_analyzer_applies_configuration_options(tmp_path: Path) -> None:
@@ -327,6 +327,52 @@ def test_jsonl_suffix_discovers_a_single_strict_record(tmp_path: Path) -> None:
     assert [item.name for item in result.declarations] == ["json", "jsonl"]
 
 
+@pytest.mark.parametrize(
+    "contents", ['\n  \n{"value":1}\n\n{"value":2}\n', "\n \t\n", ""]
+)
+def test_jsonl_accepts_blank_lines(tmp_path: Path, contents: str) -> None:
+    """Accept blank lines and empty streams in explicit JSON Lines files.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+    contents : str
+        Record stream containing blank lines or no records.
+
+    Returns
+    -------
+    None
+        The test asserts the JSON Lines facets are preserved.
+    """
+    source = tmp_path / "events.jsonl"
+    source.write_text(contents, encoding="utf-8")
+
+    result = JsonAnalyzer().analyze_file(source, tmp_path)
+
+    assert [item.name for item in result.declarations] == ["json", "jsonl"]
+
+
+def test_jsonl_blank_lines_do_not_hide_invalid_records(tmp_path: Path) -> None:
+    """Report the physical line of an invalid record after blank lines.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary repository root.
+
+    Returns
+    -------
+    None
+        The test asserts malformed nonblank records remain failures.
+    """
+    source = tmp_path / "events.jsonl"
+    source.write_text('\n{"valid":1}\n \n{"broken":}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid JSON Lines record at line 4"):
+        JsonAnalyzer().analyze_file(source, tmp_path)
+
+
 def test_jsonl_path_scope_accepts_records_in_a_json_file(tmp_path: Path) -> None:
     """Recognize JSONL content under an explicitly configured path scope.
 
@@ -342,7 +388,9 @@ def test_jsonl_path_scope_accepts_records_in_a_json_file(tmp_path: Path) -> None
     """
     source = tmp_path / "crates" / "vim" / "test_data" / "test_a.json"
     source.parent.mkdir(parents=True)
-    source.write_text('{"Put":{"state":"line\\n1"}}\n{"Key":"a"}\n', encoding="utf-8")
+    source.write_text(
+        '\n{"Put":{"state":"line\\n1"}}\n\n{"Key":"a"}\n', encoding="utf-8"
+    )
     analyzer = JsonAnalyzer()
     analyzer.configure({"jsonl_paths": ["**/crates/vim/test_data/*.json"]})
 

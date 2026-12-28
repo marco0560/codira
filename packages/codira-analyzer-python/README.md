@@ -20,6 +20,13 @@ fixtures are source data, rather than importable modules, so the Python 3.13
 Codira host also verifies newer target syntax (including the Python 3.14
 template-string fixture).
 
+The analyzer also recognizes Python 3.15 lazy import statements as a targeted
+grammar recovery and extracts their imports. It reports a target-version
+diagnostic when the declared target includes versions older than 3.15; this
+individual feature does not qualify or advertise full Python 3.15 support.
+Invalid lazy imports, including star imports and imports inside functions,
+classes, or try blocks, remain syntax errors.
+
 When upgrading the grammar:
 
 1. confirm the new grammar identity and its supported Python maximum;
@@ -52,4 +59,4 @@ pytest -q packages/codira-analyzer-python/tests
 
 Tree normalization uses iterative postorder traversal, so valid deep syntax such
 as chained assignments does not depend on Python's interpreter recursion limit.
-Runtime analyzer revision 12 invalidates cached analysis from earlier revisions.
+Runtime analyzer revision 15 invalidates cached analysis from earlier revisions.
