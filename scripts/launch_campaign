@@ -1,0 +1,74 @@
+launch_campaign() (
+    set +e
+
+    cd "$HOME/Personalia/Progetti/Software/Python/codira" || exit 1
+
+    local kind="${1:-}"
+    local attempt="${2:-}"
+    local mode="${3:-start}"
+    local -a args=() statuses
+
+    case "$kind" in
+        paired|stress|analyzer) ;;
+        *)
+            printf 'Campagna sconosciuta: %s\n' "$kind" >&2
+            exit 1
+            ;;
+    esac
+
+    if [[ -z "$attempt" ]]; then
+        printf 'Specificare il tentativo (es. r2)\n' >&2
+        exit 1
+    fi
+
+    case "$mode" in
+        start)        args=() ;;
+        resume)       args=(--resume) ;;
+        retry-failed) args=(--resume --retry-failed) ;;
+        *)
+            printf 'Modalità sconosciuta: %s\n' "$mode" >&2
+            exit 1
+            ;;
+    esac
+
+    local base="$PWD/.artifacts/benchmarks/test-material"
+    local run_id="reliability-${kind}-20261210-r1"
+    local manifest="$base/$run_id/manifest.json"
+    local launch_dir="$base/operator-20261210-${kind}-${attempt}"
+
+    if [[ ! -f "$manifest" ]]; then
+        printf 'Manifest non trovato: %s\n' "$manifest" >&2
+        exit 1
+    fi
+
+    mkdir "$launch_dir" || exit 1
+
+    printf 'Run ID: %s\n' "$run_id"
+    printf 'Modalità: %s\n' "$mode"
+    printf 'Log: %s/run.log\n' "$launch_dir"
+
+    systemd-run --user --scope --quiet \
+        --property=MemoryMax=32768M \
+        --property=MemorySwapMax=4096M \
+        uv run --offline --no-sync \
+        python scripts/run_test_material_benchmarks.py \
+        "$manifest" \
+        --run --run-id "$run_id" \
+        --memory-limit-mib 32768 \
+        --swap-limit-mib 4096 \
+        "${args[@]}" 2>&1 | tee "$launch_dir/run.log"
+
+    statuses=("${PIPESTATUS[@]}")
+
+    printf '%s\n' "${statuses[0]}" > "$launch_dir/run.exit"
+    printf '%s\n' "${statuses[1]}" > "$launch_dir/tee.exit"
+
+    printf 'Campaign exit: %s; tee exit: %s\n' \
+        "${statuses[0]}" "${statuses[1]}"
+
+    if [[ "${statuses[0]}" -ne 0 ]]; then
+        exit "${statuses[0]}"
+    fi
+
+    exit "${statuses[1]}"
+)
