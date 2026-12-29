@@ -1,3 +1,9 @@
+## [2.5.5](https://github.com/marco0560/codira/compare/v2.5.4...v2.5.5) (2026-12-29)
+
+### Bug Fixes
+
+* **analyzer:** improve Python and JSON coverage ([f9f1193](https://github.com/marco0560/codira/commit/f9f1193e788ff70830599d8d5fe6639cc68fc7fe))
+
 ## [2.5.4](https://github.com/marco0560/codira/compare/v2.5.3...v2.5.4) (2026-12-10)
 
 ### Bug Fixes
