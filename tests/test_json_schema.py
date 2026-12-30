@@ -116,7 +116,7 @@ def test_context_output_matches_schema(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Validate that JSON output of context_for conforms to the JSON schema.
+    Validate populated and no-match context output against the JSON schema.
 
     Parameters
     ----------
@@ -128,7 +128,7 @@ def test_context_output_matches_schema(
     Returns
     -------
     None
-        The test asserts schema conformance for the populated case.
+        The test asserts schema conformance for populated and no-match cases.
 
     Notes
     -----
@@ -176,35 +176,6 @@ def test_context_output_matches_schema(
     expansion = cast("dict[str, object]", explain["expansion"])
     assert "graph_budget" in expansion
     assert "include_graph" in expansion
-
-
-def test_context_no_matches_schema(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Validate schema compliance for the 'no_matches' case.
-
-    Parameters
-    ----------
-    tmp_path : pathlib.Path
-        Temporary directory used as the indexed repository fixture.
-    monkeypatch : pytest.MonkeyPatch
-        Fixture used to isolate host config and pin the storage backend.
-
-    Returns
-    -------
-    None
-        The test asserts schema conformance for the no-match case.
-    """
-    schema_root = Path.cwd()
-    root = tmp_path
-    _isolate_config_paths(monkeypatch, tmp_path)
-    monkeypatch.setenv("CODIRA_INDEX_BACKEND", "sqlite")
-    schema = _load_schema(schema_root)
-    _write_context_fixture(root)
-    init_db(root)
-    index_repo(root)
 
     output = context_for(
         ContextRequest(

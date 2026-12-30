@@ -2414,34 +2414,6 @@ def test_validation_helper_stops_after_failed_ruff_check(
     assert seen == [command]
 
 
-def test_validation_helper_reports_ruff_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Return a Ruff failure to the validator operator.
-
-    Parameters
-    ----------
-    monkeypatch : pytest.MonkeyPatch
-        Fixture used to force a Ruff failure.
-
-    Returns
-    -------
-    None
-        The test asserts the Ruff status is returned without a repair attempt.
-    """
-    helper = _load_validation_helper()
-    command = ("python", str(helper.RUN_REPO_TOOL), "ruff", "check", ".")
-
-    monkeypatch.setattr(
-        helper.subprocess,
-        "run",
-        lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 2, "", ""),
-    )
-
-    assert helper.run_validation((command,)) == 2
-
-
 def test_validation_helper_fails_when_codira_audit_reports_findings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

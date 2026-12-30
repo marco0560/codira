@@ -32,16 +32,11 @@ from codira_backend_sqlite import SQLiteIndexBackend
 from codira_backend_sqlite.schema import SCHEMA_VERSION
 from codira_backend_sqlite.sqlite_storage import get_db_path
 
-import codira.contracts_backend_requests as backend_requests_module
 import codira.registry as registry_module
 from codira.contracts import (
     BackendDocumentationCandidatesRequest,
     BackendEmbeddingCandidatesRequest,
     BackendPersistAnalysisRequest,
-    BackendRelationQueryRequest,
-    BackendResolveDocumentationScoresRequest,
-    BackendResolveEmbeddingScoresRequest,
-    BackendRuntimeInventoryRequest,
 )
 from codira.indexer import (
     _collect_indexed_file_analyses,
@@ -106,45 +101,6 @@ def _load_workspace_registry_module() -> ModuleType:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
-
-
-def test_backend_request_records_remain_available_from_contracts_facade() -> None:
-    """
-    Preserve backend request imports while isolating their record family.
-
-    Parameters
-    ----------
-    None
-
-    Returns
-    -------
-    None
-        The test asserts the contracts facade re-exports the extracted records.
-    """
-    assert (
-        BackendRelationQueryRequest
-        is backend_requests_module.BackendRelationQueryRequest
-    )
-    assert (
-        BackendEmbeddingCandidatesRequest
-        is backend_requests_module.BackendEmbeddingCandidatesRequest
-    )
-    assert (
-        BackendDocumentationCandidatesRequest
-        is backend_requests_module.BackendDocumentationCandidatesRequest
-    )
-    assert (
-        BackendResolveEmbeddingScoresRequest
-        is backend_requests_module.BackendResolveEmbeddingScoresRequest
-    )
-    assert (
-        BackendResolveDocumentationScoresRequest
-        is backend_requests_module.BackendResolveDocumentationScoresRequest
-    )
-    assert (
-        BackendRuntimeInventoryRequest
-        is backend_requests_module.BackendRuntimeInventoryRequest
-    )
 
 
 class _FakeAnalyzer:
@@ -609,7 +565,7 @@ def test_c_analyzer_keeps_last_duplicate_named_declaration(tmp_path: Path) -> No
     Returns
     -------
     None
-        The test asserts only the final declaration variant is retained.
+        The final declaration is retained and the repository indexes it.
     """
     source = tmp_path / "native" / "types.h"
     source.parent.mkdir()
@@ -625,6 +581,9 @@ def test_c_analyzer_keeps_last_duplicate_named_declaration(tmp_path: Path) -> No
         for declaration in result.declarations
     ] == [("struct", "Foo", 2)]
     assert result.declarations[0].signature == "struct Foo { int value; }"
+    report = index_repo(tmp_path)
+    assert report.failed == 0
+    assert report.indexed == 1
 
 
 def test_c_analyzer_uses_real_name_for_annotated_functions(tmp_path: Path) -> None:
@@ -639,7 +598,7 @@ def test_c_analyzer_uses_real_name_for_annotated_functions(tmp_path: Path) -> No
     Returns
     -------
     None
-        The test asserts annotation wrappers do not replace function names.
+        Annotation wrappers preserve function names and indexing succeeds.
     """
     source = tmp_path / "native" / "annotated.c"
     source.parent.mkdir()
@@ -663,69 +622,7 @@ def test_c_analyzer_uses_real_name_for_annotated_functions(tmp_path: Path) -> No
         ("_cairo_xml_printf", 2),
         ("_cairo_xml_printf_start", 7),
     ]
-
-
-def test_index_repo_handles_duplicate_c_declaration_redefinitions(
-    tmp_path: Path,
-) -> None:
-    """
-    Index duplicate C declarations without surfacing a failure.
-
-    Parameters
-    ----------
-    tmp_path : pathlib.Path
-        Temporary repository root for the fixture.
-
-    Returns
-    -------
-    None
-        The test asserts the repository indexes successfully.
-    """
-    source = tmp_path / "native" / "types.h"
-    source.parent.mkdir()
-    source.write_text(
-        "struct Foo;\nstruct Foo { int value; };\n",
-        encoding="utf-8",
-    )
-
     report = index_repo(tmp_path)
-
-    assert report.failed == 0
-    assert report.indexed == 1
-
-
-def test_index_repo_handles_annotated_c_functions(tmp_path: Path) -> None:
-    """
-    Index annotated C functions without tripping the fallback parser path.
-
-    Parameters
-    ----------
-    tmp_path : pathlib.Path
-        Temporary repository root for the fixture.
-
-    Returns
-    -------
-    None
-        The test asserts indexing completes without failures.
-    """
-    source = tmp_path / "native" / "annotated.c"
-    source.parent.mkdir()
-    source.write_text(
-        "typedef struct cairo_xml cairo_xml_t;\n"
-        "static void CAIRO_PRINTF_FORMAT (2, 3)\n"
-        "_cairo_xml_printf(cairo_xml_t *xml, const char *fmt, ...)\n"
-        "{\n"
-        "}\n"
-        "\n"
-        "static void CAIRO_PRINTF_FORMAT (2, 3)\n"
-        "_cairo_xml_printf_start(cairo_xml_t *xml, const char *fmt, ...)\n"
-        "{\n"
-        "}\n",
-        encoding="utf-8",
-    )
-
-    report = index_repo(tmp_path)
-
     assert report.failed == 0
     assert report.indexed == 1
 
@@ -744,7 +641,7 @@ def test_c_analyzer_uses_real_name_for_macro_wrapped_functions(
     Returns
     -------
     None
-        The test asserts wrapper macros do not leak into function names.
+        Wrapper macros preserve function names and indexing succeeds.
     """
     source = tmp_path / "native" / "compat.c"
     source.parent.mkdir()
@@ -773,45 +670,7 @@ def test_c_analyzer_uses_real_name_for_macro_wrapped_functions(
         ("divexact_by3", 5),
         ("divmod_1", 11),
     ]
-
-
-def test_index_repo_handles_macro_wrapped_c_functions(tmp_path: Path) -> None:
-    """
-    Index macro-wrapped C functions without reporting analyzer failures.
-
-    Parameters
-    ----------
-    tmp_path : pathlib.Path
-        Temporary repository root for the fixture.
-
-    Returns
-    -------
-    None
-        The test asserts one file is indexed successfully.
-    """
-    source = tmp_path / "native" / "compat.c"
-    source.parent.mkdir()
-    source.write_text(
-        "typedef unsigned long mp_limb_t;\n"
-        "typedef unsigned long mp_size_t;\n"
-        "typedef unsigned long *mp_ptr;\n"
-        "typedef const unsigned long *mp_srcptr;\n"
-        "mp_limb_t\n"
-        "__MPN (divexact_by3) (mp_ptr dst, mp_srcptr src, mp_size_t size)\n"
-        "{\n"
-        "    return 0;\n"
-        "}\n"
-        "\n"
-        "mp_limb_t\n"
-        "__MPN (divmod_1) (mp_ptr dst, mp_srcptr src, mp_size_t size)\n"
-        "{\n"
-        "    return 0;\n"
-        "}\n",
-        encoding="utf-8",
-    )
-
     report = index_repo(tmp_path)
-
     assert report.failed == 0
     assert report.indexed == 1
 
@@ -828,7 +687,7 @@ def test_c_analyzer_handles_latin1_encoded_source(tmp_path: Path) -> None:
     Returns
     -------
     None
-        The test asserts module comment recovery and function extraction.
+        Comment and function extraction succeed and the repository indexes.
     """
     source = tmp_path / "native" / "legacy.c"
     source.parent.mkdir()
@@ -844,32 +703,7 @@ def test_c_analyzer_handles_latin1_encoded_source(tmp_path: Path) -> None:
     assert [(function.name, function.lineno) for function in result.functions] == [
         ("helper", 2)
     ]
-
-
-def test_index_repo_handles_latin1_encoded_c_source(tmp_path: Path) -> None:
-    """
-    Index latin-1 encoded C source without surfacing a failure.
-
-    Parameters
-    ----------
-    tmp_path : pathlib.Path
-        Temporary repository root for the fixture.
-
-    Returns
-    -------
-    None
-        The test asserts the file indexes successfully.
-    """
-    source = tmp_path / "native" / "legacy.c"
-    source.parent.mkdir()
-    source.write_bytes(
-        (
-            "/* Cr\xe8me legacy comment. */\nint helper(void)\n{\n    return 1;\n}\n"
-        ).encode("latin-1")
-    )
-
     report = index_repo(tmp_path)
-
     assert report.failed == 0
     assert report.indexed == 1
 

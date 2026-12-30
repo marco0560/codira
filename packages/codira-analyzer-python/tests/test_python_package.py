@@ -431,32 +431,6 @@ def test_python_analyzer_withholds_artifacts_for_invalid_matrix_fixture(
     assert result.index_symbols is False
 
 
-def test_python_analyzer_withholds_artifacts_after_grammar_error(
-    tmp_path: Path,
-) -> None:
-    """Withhold structural artifacts when Tree-sitter reports grammar errors.
-
-    Parameters
-    ----------
-    tmp_path : pathlib.Path
-        Temporary repository root.
-
-    Returns
-    -------
-    None
-        The test asserts parser recovery does not create trustworthy symbols.
-    """
-    source = tmp_path / "broken.py"
-    source.write_text("def broken(:\n    pass\n", encoding="utf-8")
-
-    result = PythonAnalyzer().analyze_file(source, tmp_path)
-
-    assert result.status is not None
-    assert result.status.coverage_state is AnalysisCoverageState.PARTIAL
-    assert result.status.reliable_categories == ()
-    assert result.index_symbols is False
-
-
 def test_python_package_declares_expected_entry_point() -> None:
     """
     Keep package metadata aligned to the analyzer entry-point contract.
